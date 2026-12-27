@@ -1,0 +1,35 @@
+# Fresh, throwaway stack for crash scenarios. Passwords here are lab-only.
+name: walferry-check
+services:
+  postgres:
+    image: postgres:17
+    environment: { POSTGRES_PASSWORD: lab }
+    command: postgres -c wal_level=logical -c max_replication_slots=16 -c max_wal_senders=16 -c max_wal_size=4GB
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 60 }
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: IN://:9092,OUT://:29092,CTL://:9093
+      KAFKA_ADVERTISED_LISTENERS: IN://kafka:9092,OUT://127.0.0.1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: IN:PLAINTEXT,OUT:PLAINTEXT,CTL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: IN
+      KAFKA_CONTROLLER_LISTENER_NAMES: CTL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports: ["127.0.0.1:29092:29092"]
+    healthcheck: { test: ["CMD", "nc", "-z", "localhost", "9092"], interval: 1s, retries: 60 }
+  tool:
+    image: walferry-check-debezium:${DEBEZIUM_VERSION:-3.8.0.Final}
+    build:
+      context: ../baseline/connect
+      args: { DEBEZIUM_VERSION: "${DEBEZIUM_VERSION:-3.8.0.Final}" }
+    # Save progress often, so a crash lands between two saves inside one transaction.
+    entrypoint: ["sh", "-c", "sed 's/^offset.flush.interval.ms=.*/offset.flush.interval.ms=100/' /etc/connect.properties > /tmp/c.properties && exec /opt/kafka/bin/connect-distributed.sh /tmp/c.properties"]
+    environment: { KAFKA_HEAP_OPTS: "-Xms1g -Xmx1g" }
+    ports: ["127.0.0.1:28083:8083"]

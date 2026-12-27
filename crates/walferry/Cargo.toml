@@ -1,0 +1,43 @@
+[package]
+name = "walferry"
+description = "Postgres change data capture to Kafka, light and correct"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# TLS and SASL for Kafka. Builds OpenSSL from source, so it is off for quick local builds.
+kafka-tls = ["rdkafka/ssl-vendored"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
+itoa = "1"
+memchr = "2"
+pgwire-replication = { version = "0.6", default-features = false, features = ["tls-rustls"] }
+rdkafka = { version = "0.40", default-features = false, features = ["libz"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tikv-jemallocator = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.14"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

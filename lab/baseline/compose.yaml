@@ -1,0 +1,49 @@
+# Fresh, throwaway stack for one measurement. Passwords here are lab-only.
+# cpuset gives each part its own real cores, so the load generator and the
+# broker cannot take CPU from the tool being measured.
+name: walferry-baseline
+services:
+  postgres:
+    image: postgres:17
+    cpuset: "2-5"
+    environment: { POSTGRES_PASSWORD: lab }
+    command: >
+      postgres -c wal_level=logical -c max_replication_slots=32 -c max_wal_senders=32
+      -c shared_buffers=512MB -c max_wal_size=8GB -c max_connections=200
+    ports: ["127.0.0.1:15432:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 60 }
+  kafka:
+    image: apache/kafka:4.1.1
+    cpuset: "6-9"
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms1g -Xmx1g"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: IN://:9092,OUT://:19092,CTL://:9093
+      KAFKA_ADVERTISED_LISTENERS: IN://kafka:9092,OUT://127.0.0.1:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: IN:PLAINTEXT,OUT:PLAINTEXT,CTL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: IN
+      KAFKA_CONTROLLER_LISTENER_NAMES: CTL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The broker stamps each message, so latency and drain time do not
+      # depend on any clock or setting inside the tool being measured.
+      KAFKA_LOG_MESSAGE_TIMESTAMP_TYPE: LogAppendTime
+    ports: ["127.0.0.1:19092:19092"]
+    healthcheck: { test: ["CMD", "nc", "-z", "localhost", "9092"], interval: 1s, retries: 60 }
+  debezium:
+    profiles: [debezium]
+    build: { context: connect }
+    cpuset: "0-1"
+    environment: { KAFKA_HEAP_OPTS: "${HEAP:-}" }
+    ports: ["127.0.0.1:18083:8083"]
+  deltaforge:
+    profiles: [deltaforge]
+    image: ghcr.io/vnvo/deltaforge:0.1.0-rc.1
+    cpuset: "0-1"
+    command: ["--config", "/cfg", "--storage-path", "/state/df.db"]
+    volumes: ["./run/deltaforge:/cfg:ro", "state:/state"]
+volumes: { state: {} }
