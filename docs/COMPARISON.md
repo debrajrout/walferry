@@ -15,7 +15,7 @@ the same. These were not:
 | In Postgres | Debezium sends | walferry sends |
 |---|---|---|
 | A real `null` in a column that has a default | the default (`'r'` for `text default 'r'`) | `null` |
-| A large value that the update did not touch, in many types (`bytea` as base64, arrays of dates, decimals or timestamps with time zone, bit strings) | `null`, as if it was erased | the placeholder `__debezium_unavailable_value` |
+| A large value that the update did not touch, in many types (`bytea` as base64, arrays of dates, decimals or timestamps with time zone, bit strings) | `null`, as if it was erased | the placeholder `__debezium_unavailable_value`, or the real value with `large_values = "read"` |
 | `numeric` with a negative scale, such as `numeric(3,-2)` | a number with 2,046 wrong decimals | the number |
 | Arrays inside arrays | `null` for each inner array | the values |
 | A numeric array that holds `NaN` | `null` for the whole array | the array |

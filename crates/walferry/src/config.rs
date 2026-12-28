@@ -132,6 +132,8 @@ pub struct Pipeline {
     pub delivery: Delivery,
     #[serde(default)]
     pub backfill: Backfill,
+    #[serde(default)]
+    pub large_values: LargeValues,
     /// After a delete, also send an empty message so that Kafka can drop the key (`debezium` format only).
     #[serde(default = "yes")]
     pub tombstones: bool,
@@ -174,6 +176,17 @@ pub enum Backfill {
     Initial,
     /// Only stream new changes.
     Never,
+}
+
+/// What to send for a large value that an update did not touch. Postgres leaves it out of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LargeValues {
+    /// The same text as Debezium.
+    #[default]
+    Placeholder,
+    /// Read it from the table. It can be newer than the change, never older.
+    Read,
 }
 
 #[derive(Clone, Deserialize)]

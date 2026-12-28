@@ -290,6 +290,57 @@ def large_rows():
 
 
 @test
+def large_values_read():
+    """large_values = "read": real values instead of placeholders, never older than the change, and nothing gets stuck."""
+    database("lread", """create table t (id int primary key, s text, big text, raw bytea, doc jsonb, list text[], pad char(9000), n int);
+        alter table t alter big set storage external, alter raw set storage external, alter doc set storage external,
+            alter list set storage external, alter pad set storage external;
+        create table gone (id int primary key, s int, big text); alter table gone alter big set storage external;
+        create table huge (id int primary key, s int, big text); alter table huge alter big set storage external;
+        create publication p for table t, gone, huge;""")
+    tool = Tool("lread", extra='large_values = "read"').start()
+    row = """insert into t select g, 'new', repeat('a', 9000), decode(repeat('ab', 9000), 'hex'), to_jsonb(repeat('j', 9000)), array[repeat('l', 9000), null], 'pad'"""
+    sql("lread", f"{row} from generate_series(1, 5000) g; insert into gone select g, 0, repeat('g', 9000) from generate_series(1, 20) g;"
+                 "insert into huge select g, 0, repeat(g::text, 5000000) from generate_series(1, 9) g;")
+    arrives("lread.public.t", 5000, 60)
+    began = time.time()
+    sql("lread", "update t set s = 'x'")
+    got = arrives("lread.public.t", 10000, 60)
+    print(f"    5000 updates with 5 large values each: {time.time() - began:.1f} s")
+    whole = [{k: v for k, v in m["after"].items() if k != "s"} for _, m in got]
+    eq(whole[5000:], whole[:5000], "the same values as when they were inserted")
+    # In one transaction: the last value counts, not the one from before it. A new key keeps the value. A deleted row has none.
+    sql("lread", """begin; update t set big = repeat('b', 9000) where id = 1; update t set s = 'y' where id = 1; commit;
+        update t set id = 9001 where id = 2;
+        begin; update t set s = 'y' where id = 3; delete from t where id = 3; commit;""")
+    got = [m["after"] and m["after"]["big"][:3] for _, m in arrives("lread.public.t", 10008)[10000:] if m]
+    eq(got, ["bbb", "bbb", None, "aaa", "__d", None])
+    # Rows of 5 MB each, more than fit into memory at once.
+    sql("lread", "update huge set s = 1; update huge set s = 2")
+    eq([m["after"]["big"] == str(k["id"]) * 5_000_000 for k, m in arrives("lread.public.huge", 27, 60)], [True] * 27)
+    # Tables that changed or went away since then.
+    sql("lread", """begin; update gone set s = 1 where id = 1; alter table gone rename to gone2; commit;
+        begin; update gone2 set s = 1 where id = 2; alter table gone2 drop column big; commit;
+        begin; update gone2 set s = 2 where id = 2; drop table gone2; commit; update t set s = 'z' where id = 4;""")
+    eq([m["after"]["s"] for _, m in arrives("lread.public.t", 10009)[10008:]], ["z"])
+    assert "walferry_rows_gone_total{pipeline=\"lread\"}" in tool.get("/metrics")[1]
+    # A commit that waits for a standby is in the log, but nobody can see it yet. The old value must not be sent.
+    psql("alter system set synchronous_standby_names = 'nobody'")
+    psql("select pg_reload_conf()")
+    try:
+        slow = subprocess.Popen(["docker", "exec", f"{PROJECT}-postgres-1", "psql", "-U", "postgres", "-d", "lread", "-c",
+                                 "begin; update t set big = repeat('c', 9000) where id = 5; update t set s = 'c' where id = 5; commit"], stdout=subprocess.DEVNULL)
+        time.sleep(4)
+        eq(len(read("lread.public.t")), 10009, "nothing is sent while the commit waits")
+    finally:
+        psql("alter system reset synchronous_standby_names")
+        psql("select pg_reload_conf()")
+    slow.wait(30)
+    eq([m["after"]["big"][:3] for _, m in arrives("lread.public.t", 10011)[10009:]], ["ccc", "ccc"])
+    eq(tool.status()["restarts"], 0)
+
+
+@test
 def huge_transaction():
     """2 million rows in one transaction and a slow Kafka, in 128 MB of memory."""
     database("huge", "create table t (id int primary key, a text); create publication p for table t;")

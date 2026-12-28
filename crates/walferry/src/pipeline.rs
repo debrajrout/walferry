@@ -10,19 +10,20 @@
 //!    row can never be older than a change that readers already have.
 //! 4. Anything unexpected ends the run. The next run starts again from the saved position.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use bytes::Bytes;
 use futures_util::{FutureExt as _, TryStreamExt as _};
 use pgwire_replication::{ReplicationClient, ReplicationEvent};
 use tokio::sync::watch;
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
 
 use crate::avro;
-use crate::config::{Backfill, Kafka, Pipeline, SchemaRegistry};
+use crate::config::{Backfill, Kafka, LargeValues, Pipeline, SchemaRegistry};
 use crate::event::{self, Column, Encoding, Format, Lsn, Op, Origin, Row, Table};
 use crate::kafka::Sink;
 use crate::pg::{self, Published, Snapshot};
@@ -53,6 +54,11 @@ const SPLIT_AFTER: Duration = Duration::from_secs(240);
 /// Aim for chunks of this size, whatever the width of the rows.
 const CHUNK_BYTES: usize = 8 << 20;
 const CHUNK_ROWS: usize = 20_000;
+/// How many changes wait at most for one reading of large values, and how many bytes of them.
+const WAITING_ROWS: usize = 500;
+const WAITING_BYTES: usize = 4 << 20;
+/// Hold about this much of the values that were read. One value can be larger.
+const FOUND_BYTES: usize = 16 << 20;
 
 /// Microseconds from 1970 to 2000, where Postgres starts to count.
 const PG_EPOCH_US: i64 = 946_684_800_000_000;
@@ -144,6 +150,33 @@ struct Copying {
     rows_per_chunk: usize,
 }
 
+/// A change that waits for large values, or stands behind one that does.
+struct Waiting {
+    relation: u32,
+    origin: Origin,
+    data: Bytes,
+}
+
+/// The number of a waiting change, and its key as SQL values.
+type RowKey = (usize, Vec<String>);
+
+/// Values read from a table for one waiting change.
+struct Found {
+    row: SimpleQueryRow,
+    /// Each column's place in the table, and in `row`.
+    places: Arc<Vec<(usize, usize)>>,
+}
+
+impl Found {
+    fn fill<'a>(&'a self, new: &mut Row<'a>) {
+        for (column, place) in self.places.iter() {
+            if let Some(cell) = new.get_mut(*column).filter(|c| **c == Cell::Unchanged) {
+                *cell = self.row.get(*place).map_or(Cell::Null, |text| Cell::Text(text.as_bytes()));
+            }
+        }
+    }
+}
+
 struct Engine<'a> {
     cfg: &'a Pipeline,
     status: &'a Status,
@@ -156,6 +189,13 @@ struct Engine<'a> {
     catalog: Catalog,
     /// Tables by id. `None` is a table we were told to leave out.
     tables: HashMap<u32, Option<Arc<Table>>>,
+    /// The types of their columns, as the stream described them.
+    column_types: HashMap<u32, Vec<u32>>,
+    /// Changes in order, not sent yet. Empty unless large values are read from the tables.
+    waiting: Vec<Waiting>,
+    waiting_bytes: usize,
+    /// How many changes to read values for at once. Starts small, because the values can be huge.
+    read_rows: usize,
     tx: Option<Tx>,
     /// Where the last whole transaction ended.
     position: Lsn,
@@ -218,6 +258,10 @@ async fn run(
         stream,
         catalog: Catalog::new(),
         tables: HashMap::new(),
+        column_types: HashMap::new(),
+        waiting: Vec::new(),
+        waiting_bytes: 0,
+        read_rows: 8,
         tx: None,
         position: start,
         previous_commit: start,
@@ -395,6 +439,54 @@ async fn follow_failover(stream: &mut ReplicationClient, state: &mut State, cfg:
     Ok(())
 }
 
+/// The columns whose values an update left out and did not give in any other way. Empty if the row has no key
+/// to find it by.
+fn missing(table: &Table, message: &Message<'_>) -> Vec<usize> {
+    match message {
+        Message::Update { old, new, .. } if table.has_key() && !matches!(old, Some(Old::Full(_))) => {
+            new.cells().enumerate().filter(|(_, c)| *c == Cell::Unchanged).map(|(i, _)| i).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The query for large values: one row for each change, in order, with its number and whether the row exists.
+/// Also says where each column is in the result. `None` if the table was altered so that nothing fits.
+fn lookup(
+    table: &Table,
+    types: Option<&Vec<u32>>,
+    now: &[pg::TableColumn],
+    name: &str,
+    columns: &BTreeSet<usize>,
+    rows: &[RowKey],
+) -> Option<(String, Vec<(usize, usize)>)> {
+    let current = |i: usize, name: &str| {
+        now.iter().find(|c| c.name == name && types.and_then(|t| t.get(i)) == Some(&c.type_oid))
+    };
+    let key: Vec<_> = table.key_columns().map(|(i, c)| current(i, &c.name)).collect::<Option<_>>()?;
+    let kept: Vec<_> =
+        columns.iter().filter_map(|i| Some((*i, current(*i, &table.columns.get(*i)?.name)?))).collect();
+    let values: Vec<_> = rows
+        .iter()
+        .map(|(n, values)| {
+            let casts = values.iter().zip(&key).map(|(v, c)| format!(", {v}::{}", c.type_name));
+            format!("({n}{})", casts.collect::<String>())
+        })
+        .collect();
+    let names: String = (0..key.len()).map(|i| format!(", k{i}")).collect();
+    let on: Vec<_> =
+        key.iter().enumerate().map(|(i, c)| format!("t.{} = v.k{i}", pg::ident(&c.name))).collect();
+    let list: String = kept.iter().map(|(_, c)| format!(", t.{}", pg::ident(&c.name))).collect();
+    let first = pg::ident(&key.first()?.name);
+    let sql = format!(
+        "select v.n, t.{first}{list} from (values {}) v (n{names}) left join {name} t on {} order by v.n",
+        values.join(", "),
+        on.join(" and "),
+    );
+    let places = kept.iter().enumerate().map(|(place, (i, _))| (*i, place + 2)).collect();
+    Some((sql, places))
+}
+
 impl Engine<'_> {
     async fn work(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let interval = Duration::from_millis(self.cfg.commit_interval_ms);
@@ -402,6 +494,10 @@ impl Engine<'_> {
         loop {
             // Take what is already here without waiting. `None` means the stream is quiet right now.
             let mut next = tokio::task::unconstrained(self.stream.recv()).now_or_never();
+            if next.is_none() && !self.waiting.is_empty() {
+                self.send_waiting().await?;
+                continue;
+            }
             if next.is_none() {
                 if self.tx.is_none() {
                     if self.records > 0 && self.last_commit.elapsed() >= interval {
@@ -448,6 +544,7 @@ impl Engine<'_> {
                     );
                     self.status.split_transactions.fetch_add(1, Relaxed);
                     // The position stays before this transaction, so nothing of it can be lost.
+                    self.send_waiting().await?;
                     self.sink.commit(None).await?;
                     self.records = 0;
                 }
@@ -468,6 +565,7 @@ impl Engine<'_> {
 
     /// Commits rows and position to Kafka, then tells Postgres.
     async fn commit(&mut self) -> Result<()> {
+        self.send_waiting().await?;
         self.state.lsn = self.position.max(self.state.lsn);
         self.sink.commit(Some(&self.state.write()?)).await?;
         self.stream.update_applied_lsn(pgwire_replication::Lsn::from_u64(self.state.lsn.0));
@@ -551,7 +649,7 @@ impl Engine<'_> {
                 self.tx = Some(Tx { xid, commit_us: commit_time_micros + PG_EPOCH_US });
             }
             ReplicationEvent::XLogData { wal_start, data, .. } => {
-                self.change(Lsn(wal_start.as_u64()), &data).await?
+                self.change(Lsn(wal_start.as_u64()), data).await?
             }
             ReplicationEvent::Commit { lsn, end_lsn, .. } => {
                 let tx = self.tx.take().ok_or_else(|| anyhow!("a commit without a transaction"))?;
@@ -571,10 +669,13 @@ impl Engine<'_> {
         Ok(false)
     }
 
-    async fn change(&mut self, lsn: Lsn, data: &[u8]) -> Result<()> {
-        let message = pgoutput::decode(data).context("reading the change stream")?;
+    async fn change(&mut self, lsn: Lsn, data: Bytes) -> Result<()> {
+        let message = pgoutput::decode(&data).context("reading the change stream")?;
         let relation = match message {
             Message::Relation(relation) => {
+                // The waiting changes belong to the old description.
+                self.send_waiting().await?;
+                self.column_types.insert(relation.oid, relation.columns.iter().map(|c| c.type_oid).collect());
                 let table = self.relation(&relation).await?;
                 self.tables.insert(relation.oid, table);
                 return Ok(());
@@ -611,6 +712,177 @@ impl Engine<'_> {
             commit_us: tx.commit_us,
             now_us: now_us(),
         };
+        if self.cfg.large_values == LargeValues::Read
+            && (!self.waiting.is_empty() || !missing(&table, &message).is_empty())
+        {
+            self.waiting_bytes += data.len();
+            self.waiting.push(Waiting { relation, origin, data });
+            if self.waiting.len() >= WAITING_ROWS || self.waiting_bytes >= WAITING_BYTES {
+                self.send_waiting().await?;
+            }
+            return Ok(());
+        }
+        self.send_change(&table, message, &origin, None).await
+    }
+
+    /// Sends every waiting change, in order.
+    async fn send_waiting(&mut self) -> Result<()> {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        self.waiting_bytes = 0;
+        while !waiting.is_empty() {
+            let asked = waiting.len().min(self.read_rows);
+            let (mut found, ready) = self.read_large_values(waiting.get(..asked).unwrap_or_default()).await?;
+            if ready < asked {
+                self.read_rows = ready.max(1);
+            } else if asked == self.read_rows {
+                self.read_rows = (asked * 2).min(WAITING_ROWS);
+            }
+            for (n, w) in waiting.drain(..ready).enumerate() {
+                let message = pgoutput::decode(&w.data).context("reading the change stream")?;
+                let Some(table) = self.tables.get(&w.relation).and_then(Clone::clone) else { continue };
+                if !missing(&table, &message).is_empty() {
+                    let count = if found.contains_key(&n) {
+                        &self.status.rows_read_back
+                    } else {
+                        &self.status.rows_gone
+                    };
+                    count.fetch_add(1, Relaxed);
+                }
+                self.send_change(&table, message, &w.origin, found.remove(&n).as_ref()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the large values that the waiting changes lack. Returns them by the number of the change, and
+    /// how many changes can be sent now: the rest did not fit into memory.
+    ///
+    /// A value may be newer than its change. Then the stream still holds a later change with that value, so
+    /// readers always end with the right one. It must never be older, because nothing would correct it.
+    async fn read_large_values(&mut self, waiting: &[Waiting]) -> Result<(HashMap<usize, Found>, usize)> {
+        let mut found = HashMap::new();
+        // By table: the columns to read, and each change's number and key.
+        let mut wanted: BTreeMap<u32, (BTreeSet<usize>, Vec<RowKey>)> = BTreeMap::new();
+        for (n, w) in waiting.iter().enumerate() {
+            let message = pgoutput::decode(&w.data).context("reading the change stream")?;
+            let Some(Some(table)) = self.tables.get(&w.relation) else { continue };
+            let columns = missing(table, &message);
+            if let Message::Update { new, .. } = message
+                && !columns.is_empty()
+            {
+                let new: Row<'_> = new.cells().collect();
+                let key = table
+                    .key_columns()
+                    .map(|(i, _)| match new.get(i) {
+                        Some(Cell::Text(text)) => Ok(pg::literal(std::str::from_utf8(text)?)),
+                        _ => Ok("null".to_owned()),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let table = wanted.entry(w.relation).or_default();
+                table.0.extend(columns);
+                table.1.push((n, key));
+            }
+        }
+        if wanted.is_empty() {
+            return Ok((found, waiting.len()));
+        }
+
+        let oids: Vec<u32> = wanted.keys().copied().collect();
+        let names = self.lock_and_see(&oids, waiting).await?;
+        let (mut ready, mut bytes) = (waiting.len(), 0);
+        for (oid, (columns, rows)) in &wanted {
+            // A table that was dropped since then has nothing to read; its changes get the placeholder.
+            let (Some(name), Some(Some(table))) = (names.get(oid), self.tables.get(oid)) else { continue };
+            let Some((sql, places)) = lookup(
+                table,
+                self.column_types.get(oid),
+                &pg::columns(&self.pg, *oid).await?,
+                name,
+                columns,
+                rows,
+            ) else {
+                continue;
+            };
+            let places = Arc::new(places);
+            let stream = self.pg.simple_query_raw(&sql).await;
+            let stream = stream.with_context(|| format!("reading large values of {name}"))?;
+            let mut stream = std::pin::pin!(stream);
+            while let Some(message) =
+                stream.try_next().await.with_context(|| format!("reading large values of {name}"))?
+            {
+                let SimpleQueryMessage::Row(row) = message else { continue };
+                let n: usize = row.get(0).unwrap_or_default().parse().context("reading large values")?;
+                if n >= ready {
+                    break;
+                }
+                // The rows come in the order of the changes. The very first one is always kept, so there is progress.
+                bytes += (0..row.len()).filter_map(|i| row.get(i)).map(str::len).sum::<usize>();
+                if row.get(1).is_some() {
+                    found.insert(n, Found { row, places: Arc::clone(&places) });
+                }
+                if bytes >= FOUND_BYTES {
+                    ready = n + 1;
+                    break;
+                }
+            }
+        }
+        self.pg.batch_execute("commit").await?;
+        Ok((found, ready))
+    }
+
+    /// Opens a snapshot that shows every waiting change, with the tables locked so that their columns stay as
+    /// they are. Returns the tables' names; they may have been renamed since the change.
+    async fn lock_and_see(&mut self, oids: &[u32], waiting: &[Waiting]) -> Result<HashMap<u32, String>> {
+        let started = Instant::now();
+        let mut warned = false;
+        loop {
+            let names = pg::names(&self.pg, oids).await?;
+            let mut begin =
+                "begin isolation level repeatable read read only; set local lock_timeout = '3s'".to_owned();
+            if !names.is_empty() {
+                let list: Vec<_> = names.values().map(String::as_str).collect();
+                begin = format!("{begin}; lock table {} in access share mode", list.join(", "));
+            }
+            let locked = self.pg.batch_execute(&begin).await;
+            if let Err(e) = locked {
+                self.pg.batch_execute("rollback").await?;
+                let again = [
+                    tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE,
+                    tokio_postgres::error::SqlState::UNDEFINED_TABLE,
+                ];
+                if !e.code().is_some_and(|c| again.contains(c)) {
+                    return Err(e).context("reading large values");
+                }
+            } else {
+                let snapshot = self.snapshot().await?;
+                // Postgres writes a commit to the log a moment before others can see it. Values read now could
+                // be older than the change.
+                if waiting.iter().filter_map(|w| w.origin.xid).all(|xid| snapshot.sees(xid)) {
+                    self.unseen.retain(|xid| !snapshot.sees(*xid));
+                    if self.unseen.is_empty() {
+                        return Ok(names);
+                    }
+                }
+                self.pg.batch_execute("rollback").await?;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if !warned && started.elapsed() > Duration::from_secs(10) {
+                warned = true;
+                tracing::warn!(
+                    pipeline = self.cfg.name,
+                    "still waiting to read large values: a table is locked, or a commit waits for a standby"
+                );
+            }
+        }
+    }
+
+    async fn send_change(
+        &mut self,
+        table: &Table,
+        message: Message<'_>,
+        origin: &Origin,
+        found: Option<&Found>,
+    ) -> Result<()> {
         let read = |tuple: pgoutput::Tuple<'_>| -> Result<()> {
             ensure!(
                 tuple.len() == table.columns.len(),
@@ -625,7 +897,7 @@ impl Engine<'_> {
             Message::Insert { new, .. } => {
                 read(new)?;
                 let new: Row<'_> = new.cells().collect();
-                self.emit(&table, Op::Create, None, Some(&new), &origin).await?;
+                self.emit(table, Op::Create, None, Some(&new), origin).await?;
             }
             Message::Update { old, new, .. } => {
                 read(new)?;
@@ -638,22 +910,23 @@ impl Engine<'_> {
                 if let Some((old, true)) = &old {
                     event::fill_unchanged(&mut new, old);
                 }
+                if let Some(found) = found {
+                    found.fill(&mut new);
+                }
                 match &old {
                     // A changed key is a delete of the old row and a create of the new one.
                     Some((old, _)) if table.has_key() && table.key_cells(old).ne(table.key_cells(&new)) => {
-                        self.emit(&table, Op::Delete, Some(old), None, &origin).await?;
-                        self.emit(&table, Op::Create, None, Some(&new), &origin).await?;
+                        self.emit(table, Op::Delete, Some(old), None, origin).await?;
+                        self.emit(table, Op::Create, None, Some(&new), origin).await?;
                     }
-                    Some((old, true)) => {
-                        self.emit(&table, Op::Update, Some(old), Some(&new), &origin).await?
-                    }
-                    _ => self.emit(&table, Op::Update, None, Some(&new), &origin).await?,
+                    Some((old, true)) => self.emit(table, Op::Update, Some(old), Some(&new), origin).await?,
+                    _ => self.emit(table, Op::Update, None, Some(&new), origin).await?,
                 }
             }
             Message::Delete { old: Old::Key(old) | Old::Full(old), .. } => {
                 read(old)?;
                 let old: Row<'_> = old.cells().collect();
-                self.emit(&table, Op::Delete, Some(&old), None, &origin).await?;
+                self.emit(table, Op::Delete, Some(&old), None, origin).await?;
             }
             _ => {}
         }
@@ -903,5 +1176,44 @@ impl Engine<'_> {
             copying.rows_per_chunk = (CHUNK_BYTES / width.max(1)).clamp(50, CHUNK_ROWS).min(limit * 4);
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Kind;
+
+    #[test]
+    fn reading_large_values() {
+        let columns = vec![
+            Column::new("b", Kind::Int, Some(2)),
+            Column::new("a", Kind::Text, Some(1)),
+            Column::new("big", Kind::Text, None),
+            Column::new("other", Kind::Text, None),
+        ];
+        let table = Table::new("public", "t", "p", "d", columns);
+        let column = |name: &str, type_oid, type_name: &str| pg::TableColumn {
+            name: name.into(),
+            type_oid,
+            type_modifier: -1,
+            type_name: type_name.into(),
+            key_position: None,
+        };
+        let now = [column("a", 25, "text"), column("b", 23, "integer"), column("big", 25, "text")];
+        let rows = [(3, vec!["'x'".into(), "'1'".into()]), (7, vec!["'y'".into(), "'2'".into()])];
+        let types = vec![23, 25, 25, 25];
+        // `other` was dropped since then, so it is not asked for.
+        let (sql, places) =
+            lookup(&table, Some(&types), &now, "\"public\".\"t\"", &BTreeSet::from([2, 3]), &rows).unwrap();
+        assert_eq!(
+            sql,
+            "select v.n, t.\"a\", t.\"big\" from (values (3, 'x'::text, '1'::integer), (7, 'y'::text, '2'::integer)) \
+             v (n, k0, k1) left join \"public\".\"t\" t on t.\"a\" = v.k0 and t.\"b\" = v.k1 order by v.n"
+        );
+        assert_eq!(places, [(2, 2)]);
+        // The key has another type now: these rows cannot be found any more.
+        let other = vec![20, 25, 25, 25];
+        assert!(lookup(&table, Some(&other), &now, "t", &BTreeSet::from([2]), &rows).is_none());
     }
 }

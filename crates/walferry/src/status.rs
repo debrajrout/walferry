@@ -40,6 +40,9 @@ pub struct Status {
     pub truncates_ignored: AtomicU64,
     pub values_as_null: AtomicU64,
     pub split_transactions: AtomicU64,
+    /// Changes whose large values were read from the table, and those whose row was gone by then.
+    pub rows_read_back: AtomicU64,
+    pub rows_gone: AtomicU64,
     /// Log bytes that Postgres has and Kafka does not have yet.
     pub lag_bytes: AtomicU64,
     /// Time between the last commit in Postgres and its commit in Kafka.
@@ -65,6 +68,8 @@ impl Status {
             truncates_ignored: AtomicU64::new(0),
             values_as_null: AtomicU64::new(0),
             split_transactions: AtomicU64::new(0),
+            rows_read_back: AtomicU64::new(0),
+            rows_gone: AtomicU64::new(0),
             lag_bytes: AtomicU64::new(0),
             delay_us: AtomicU64::new(0),
         }
@@ -111,7 +116,7 @@ impl Status {
 
     /// Prometheus text lines: (name, kind, help, value).
     #[must_use]
-    pub fn metrics(&self) -> [(&'static str, &'static str, &'static str, f64); 11] {
+    pub fn metrics(&self) -> [(&'static str, &'static str, &'static str, f64); 13] {
         #[expect(clippy::cast_precision_loss, reason = "a gauge does not need more than 53 bits")]
         let n = |a: &AtomicU64| a.load(Relaxed) as f64;
         [
@@ -145,7 +150,7 @@ impl Status {
             (
                 "walferry_values_as_null_total",
                 "counter",
-                "NaN and infinity values sent as null",
+                "Values that the format cannot hold, sent as null",
                 n(&self.values_as_null),
             ),
             (
@@ -153,6 +158,18 @@ impl Status {
                 "counter",
                 "Transactions too long for one Kafka commit",
                 n(&self.split_transactions),
+            ),
+            (
+                "walferry_rows_read_back_total",
+                "counter",
+                "Changes whose large values were read from the table",
+                n(&self.rows_read_back),
+            ),
+            (
+                "walferry_rows_gone_total",
+                "counter",
+                "Changes sent with a placeholder because their row was gone",
+                n(&self.rows_gone),
             ),
             ("walferry_lag_bytes", "gauge", "Log bytes not yet in Kafka", n(&self.lag_bytes)),
             (

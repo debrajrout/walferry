@@ -245,6 +245,7 @@ def main():
     a.add_argument("--how", choices=["kill", "stop", "both", "restart"], default="both")
     a.add_argument("--servers", action="store_true", help="also crash Postgres and Kafka now and then")
     a.add_argument("--avro", action="store_true", help="for walferry: Avro messages, with a schema registry")
+    a.add_argument("--large", action="store_true", help="for walferry: read large values that an update did not touch from the table")
     a.add_argument("--cpus", default=None, help="for walferry; slow means more kills land in the middle of something")
     a.add_argument("--seed", type=int, default=None)
     a = a.parse_args()
@@ -255,7 +256,7 @@ def main():
     env = {"DEBEZIUM_VERSION": a.version, "WALFERRY_IMAGE": os.environ.get("WALFERRY_IMAGE", "walferry:dev"),
            "WALFERRY_CPUS": a.cpus or {"copy": "0.1", "mix": "2", "fill": "0.2"}[a.scenario],
            "KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT), "REGISTRY_PORT": str(wire.REGISTRY_PORT),
-           "WALFERRY_CONFIG": "avro.toml" if a.avro else "walferry.toml"}
+           "WALFERRY_CONFIG": "avro.toml" if a.avro else "large.toml" if a.large else "walferry.toml"}
     tool = Walferry() if ours else Debezium(a.version)
     dc = lambda *args: sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args, env=env)
     began = time.time()
@@ -327,14 +328,16 @@ def main():
         types, copied = {}, a.scenario == "fill"
         want = truth(types)
         # Readers that see rows before the tool commits them may see repeats, but never a gap or an old end.
-        res = compare(want, delivered(orders.read("read_uncommitted"), types), copied)
+        res = compare(want, delivered(orders.read("read_uncommitted"), types), copied, read=a.large)
         ok, once = not res["bad"], {}
         if ours:  # readers of committed rows only must see each change exactly once
             events = delivered(orders.read("read_committed"), types)
-            once = compare(want, events, copied, once=True)
+            once = compare(want, events, copied, once=True, read=a.large)
             table = compare_tables(real_table(types), final_state(events))
             ok = ok and not once["bad"] and not (table["missing"] or table["extra"] or table["different"])
             ok = ok and (copied or once["events"] == once["changes"])
+            # Nobody may be left with a placeholder when the values are read from the table.
+            ok = ok and not (a.large and table["unknown_values"])
             res["repeated"] = res["events"] - once["events"]
             copies_seen = sum(e.op == "r" for e in events)
             once = {"committed_events": once["events"], "copied": copies_seen, "committed_bad": once["bad"],
@@ -345,7 +348,7 @@ def main():
             if a.stops and "kill" in stopped and not (busy if copied else res["repeated"]):
                 raise RuntimeError(f"the test is not valid: no kill interrupted anything: {res}")
         ways = {w: stopped.count(w) for w in dict.fromkeys(stopped)}
-        res = {"tool": tool.name, "scenario": a.scenario, "avro": a.avro, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
+        res = {"tool": tool.name, "scenario": a.scenario, "avro": a.avro, "large": a.large, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
     except Exception:
         for name in (tool.service, "kafka", "postgres"):
             box = f"{PROJECT}-{name}-1"

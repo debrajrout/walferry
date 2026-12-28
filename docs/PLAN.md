@@ -39,7 +39,7 @@ Postgres --WAL--> [reader] -> [decoder] -> [encoder] -> [Kafka producer] --> Kaf
 | 0. Baseline | Measure Debezium and DeltaForge on the same load | Is a new tool still worth building? | Done |
 | 1. Checker | Compare Postgres with Kafka row by row | It finds a known data-loss bug in an old Debezium, and passes the fixed version | Done |
 | 2. Streaming | Reader, decoder, position, Kafka, types | 1,000+ random kills: nothing lost or wrong | Done: 1,056 stops and 14.5 million changes in one run, nothing lost or wrong |
-| 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests | Done, except re-reading large values |
+| 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests | Done |
 | 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields | Done for JSON and Avro |
 | 5. Hardening | Failover, slot loss, broker outage, 7-day run, fuzzing | No open data bug | Partly |
 | 6. Release | Docs, repeatable benchmark, signed images | v0.1 | Not started |

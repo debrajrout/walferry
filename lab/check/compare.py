@@ -8,12 +8,20 @@ The rule for each row key (at-least-once delivery, in order):
 from history import UNCHANGED
 
 
-def same(truth, got):
+def same(truth, got, later=None):
+    """`later`: the states of the row from this change on. Then the tool reads large values that an update did not touch
+    from the table: such a value must be real at this change or later, never one from before."""
     if truth.op != got.op or truth.key != got.key:
         return False
     if truth.row is None or got.row is None:
         return truth.row is got.row
-    return truth.row == got.row
+    if later is None or truth.row == got.row:
+        return truth.row == got.row
+    def fits(k, v):
+        if truth.row[k] != UNCHANGED:
+            return v == truth.row[k]
+        return v == UNCHANGED or any(s is not None and s[k] in (v, UNCHANGED) for s in later)
+    return truth.row.keys() == got.row.keys() and all(fits(k, v) for k, v in got.row.items())
 
 
 def filled(truth):
@@ -30,14 +38,15 @@ def shows(row, state):
     return state is not None and row.keys() == state.keys() and all(state[k] == UNCHANGED or v == state[k] for k, v in row.items())
 
 
-def walk(truth, got, copied=False, once=False):
+def walk(truth, got, copied=False, once=False, read=False):
     """None if correct, else (index of the first bad event, or None for a bad end, and the reason).
 
     copied: the tool started late and copied the existing rows (events "r"). A copied row may show any
             state, and the first change may come from the middle of the history.
     once:   a reader of committed rows. A copied row must not be older than what the reader already has."""
     at = {-1}  # the places in `truth` we may be at; several when changes look alike
-    states = filled(truth) if copied else []
+    states = filled(truth) if copied or read else []
+    match = (lambda i, event: same(truth[i], event, states[i:])) if read else (lambda i, event: same(truth[i], event))
     for n, event in enumerate(got):
         far = max(at)
         if event.op == "r" and copied:
@@ -47,9 +56,9 @@ def walk(truth, got, copied=False, once=False):
             at = nxt
             continue
         reach = len(truth) if copied and n == 0 else min(far + 2, len(truth))
-        nxt = {i for i in range(reach) if same(truth[i], event)}  # any earlier one, or the next
+        nxt = {i for i in range(reach) if match(i, event)}  # any earlier one, or the next
         if not nxt:
-            if any(same(t, event) for t in truth[far + 2:]):
+            if any(match(i, event) for i in range(far + 2, len(truth))):
                 return n, "lost: a change was skipped"
             if any(t.op == event.op for t in truth):
                 return n, "wrong: values match no change of this row at this point"
@@ -98,12 +107,12 @@ def by_key(changes):
     return out
 
 
-def compare(truth, got, copied=False, once=False):
+def compare(truth, got, copied=False, once=False, read=False):
     """Returns {"keys", "changes", "events", "repeated", "bad": {reason: count}, "examples": [...]}"""
     t, g = by_key(truth), by_key(got)
     bad, examples = {}, []
     for key in t.keys() | g.keys():
-        problem = walk(t[key], g.get(key, []), copied, once) if key in t else (0, "wrong: key does not exist in Postgres")
+        problem = walk(t[key], g.get(key, []), copied, once, read) if key in t else (0, "wrong: key does not exist in Postgres")
         if problem:
             at, why = problem
             kind = why.split(" ends on")[0]

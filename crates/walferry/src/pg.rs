@@ -1,6 +1,6 @@
 //! Everything walferry asks Postgres over a normal connection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -330,6 +330,17 @@ pub async fn columns(client: &Client, table: u32) -> Result<Vec<TableColumn>> {
             type_name: r.get(3),
             key_position: r.get(4),
         })
+        .collect())
+}
+
+/// The names that these tables have now, quoted. Dropped tables are left out.
+pub async fn names(client: &Client, tables: &[u32]) -> Result<HashMap<u32, String>> {
+    let sql = "select c.oid, n.nspname::text, c.relname::text from pg_class c
+               join pg_namespace n on n.oid = c.relnamespace where c.oid = any($1)";
+    let rows = client.query(sql, &[&tables]).await?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), format!("{}.{}", ident(r.get::<_, &str>(1)), ident(r.get::<_, &str>(2)))))
         .collect())
 }
 

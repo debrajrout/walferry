@@ -53,6 +53,8 @@ Odd situations, one after the other. Run all, or name the cases you want.
   moves, so Postgres can drop old log files.
 - `large_rows`: 20 MB and 30 MB text values arrive intact. An unchanged large value in an update arrives as
   Debezium's placeholder text.
+- `large_values_read`: with `large_values = "read"`, updates carry real values: also in one transaction, with a new key,
+  with rows of 5 MB, and when the table is renamed or dropped. A commit that nobody can see yet is waited for.
 - `huge_transaction`: 2 million rows in one transaction and a slow Kafka, in a 128 MB container, without a restart.
 - `table_added_later`: a table added to the publication while walferry runs is copied, including the rows of
   a transaction that was open at that time.
@@ -103,12 +105,13 @@ Run these from the repository root:
 
 ```sh
 python -m unittest discover lab/check            # checker tests, no containers
-LAB=5 python lab/check/edge.py                   # all 18 cases
+LAB=5 python lab/check/edge.py                   # all 19 cases
 LAB=5 python lab/check/edge.py reset lost_position
 LAB=7 python lab/check/same.py                   # walferry and Debezium messages
 LAB=8 python lab/check/same.py --avro            # Avro messages and their schemas
 LAB=7 python lab/check/same.py --theirs TABLE    # only what Debezium sends, for the named tables
 python lab/check/crash.py mix --avro --servers --stops 25
+python lab/check/crash.py mix --large --servers --stops 25   # large values read from the table
 python lab/check/crash.py copy --stops 15 --how kill
 python lab/check/crash.py mix --servers --stops 25
 python lab/check/gate.py --stops 1000            # long run, three labs at once

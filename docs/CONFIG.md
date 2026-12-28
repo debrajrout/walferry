@@ -127,6 +127,8 @@ Each pipeline copies one Postgres database to Kafka. One process can run several
 - `buffer_mb`, default `32`: the memory for messages that wait for Kafka. Between 1 and 2048. It is never less than the largest
   allowed message plus 1 MB. That is 65 MB unless you lower `message.max.bytes` (64 MB) in `[kafka] options`.
   At most 1,024 messages wait for each MB set here, because each message also needs some memory of its own.
+- `large_values`, default `"placeholder"`: what to send for a large value that an update did not touch. `"read"` gets
+  it from the table. See "Large unchanged values" below.
 - `types`: how values are written. See below.
 
 ### `postgres` (inside each pipeline, required)
@@ -183,8 +185,16 @@ Arrays inside arrays are flattened in Avro. JSON keeps them nested.
 ## Large unchanged values
 
 When an update does not change a large value, Postgres does not send it. With `REPLICA IDENTITY FULL`,
-walferry fills the value in from the old row. Otherwise it sends the placeholder text
-`__debezium_unavailable_value`, as Debezium does.
+walferry fills the value in from the old row. Otherwise the pipeline's `large_values` setting decides:
+
+- `"placeholder"` (default): the text `__debezium_unavailable_value`, as Debezium sends it.
+- `"read"`: walferry reads the value from the table by primary key, in batches of up to 500 changes.
+
+With `"read"`, a value that changed twice in a short time can show up early: the first message may already hold the
+newer value. It is never older than its change, so readers always end with the right value. When the row is already
+deleted, or the table has no key, or was altered at the same moment, the placeholder is sent. The metric
+`walferry_rows_gone_total` counts these. It costs extra reads on the source database, only for such updates. For the
+exact value at every step, use `REPLICA IDENTITY FULL`; Postgres then writes more log.
 
 In Avro, some types cannot hold that placeholder. Arrays of floats, booleans or timestamps, precise numerics
 and polygons are then sent as null. walferry counts them in the metric `walferry_values_as_null_total` and
