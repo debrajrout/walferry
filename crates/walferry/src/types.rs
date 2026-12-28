@@ -1,8 +1,10 @@
 //! Turns Postgres text values into the JSON that Debezium's Postgres connector writes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use serde::Deserialize;
+use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::json;
@@ -14,9 +16,10 @@ pub enum ValueError {
     Utf8,
     #[error("cannot read {value:?} as {wanted}")]
     Unreadable { wanted: &'static str, value: String },
-    #[error("{value:?} has no form in decimals = \"precise\"; use \"string\"")]
-    NotFinite { value: String },
 }
+
+/// `NaN` and infinity values that `decimals = "precise"` cannot hold and that were sent as null.
+pub static SENT_AS_NULL: AtomicU64 = AtomicU64::new(0);
 
 type Result<T> = std::result::Result<T, ValueError>;
 
@@ -91,13 +94,22 @@ pub enum Kind {
     TimeTz,
     TimestampMs,
     TimestampUs,
-    TimestampTz,
+    /// With this many digits after the second.
+    TimestampTz(u8),
     IntervalUs,
     IntervalText,
     Base64,
     Hex,
     Bit,
     Bits,
+    /// A decimal that Postgres prints like `-$1,234.50`.
+    Money(Box<Self>),
+    /// JSON inside a string.
+    Hstore,
+    Point,
+    Box,
+    Polygon,
+    Circle,
     Array(Box<Self>, u8),
 }
 
@@ -131,7 +143,7 @@ pub fn resolve(oid: u32, modifier: i32, catalog: &Catalog, options: TypeOptions)
             return Kind::Array(Box::new(resolve(element, modifier, catalog, options)), delimiter);
         }
         if t.schema != "pg_catalog" {
-            return Kind::Text;
+            return if t.name == "hstore" { Kind::Hstore } else { Kind::Text };
         }
         return builtin(&t.name, modifier, options);
     }
@@ -165,7 +177,7 @@ fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
             _ if coarse => Kind::TimestampMs,
             _ => Kind::TimestampUs,
         },
-        "timestamptz" => Kind::TimestampTz,
+        "timestamptz" => Kind::TimestampTz(u8::try_from(modifier).map_or(6, |digits| digits.min(6))),
         "interval" => match options.intervals {
             Intervals::Numeric => Kind::IntervalUs,
             Intervals::String => Kind::IntervalText,
@@ -174,6 +186,15 @@ fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
             Binary::Base64 => Kind::Base64,
             Binary::Hex => Kind::Hex,
         },
+        "money" => Kind::Money(Box::new(match options.decimals {
+            Decimals::String => Kind::DecimalString,
+            Decimals::Double => Kind::DecimalDouble,
+            Decimals::Precise => Kind::DecimalPrecise(Some(2)),
+        })),
+        "point" => Kind::Point,
+        "box" => Kind::Box,
+        "polygon" => Kind::Polygon,
+        "circle" => Kind::Circle,
         "bit" if modifier == 1 => Kind::Bit,
         "bit" | "varbit" => Kind::Bits,
         _ => Kind::Text,
@@ -184,11 +205,17 @@ fn utf8(text: &[u8]) -> Result<&str> {
     std::str::from_utf8(text).map_err(|_| ValueError::Utf8)
 }
 
-/// `NaN` and the infinities have no JSON number, so they are written as text.
+/// Always with a decimal point or exponent, so that readers who guess types from values see a
+/// float also for 100. `NaN` and the infinities have no JSON number, so they are written as text.
 fn number(out: &mut Vec<u8>, text: &[u8]) -> Result<()> {
     match text {
         b"NaN" | b"Infinity" | b"-Infinity" => json::string(out, utf8(text)?),
-        _ if is_json_number(text) => out.extend_from_slice(text),
+        _ if is_json_number(text) => {
+            out.extend_from_slice(text);
+            if !text.iter().any(|b| matches!(b, b'.' | b'e')) {
+                out.extend_from_slice(b".0");
+            }
+        }
         _ => return Err(unreadable("a number", text)),
     }
     Ok(())
@@ -220,9 +247,12 @@ fn is_json_number(text: &[u8]) -> bool {
     t.is_empty()
 }
 
-/// Values Debezium uses for `infinity` in timestamps without a time zone (microseconds).
-const FUTURE_US: i64 = 9_223_372_036_825_200_000;
-const PAST_US: i64 = -9_223_372_036_832_400_000;
+/// Values Debezium uses for `infinity` in timestamps of milliseconds.
+const FUTURE_MS: i64 = 9_223_372_036_825_200_000;
+const PAST_MS: i64 = -9_223_372_036_832_400_000;
+/// And the same for dates (days).
+const FUTURE_DAY: i64 = 2_146_033_979;
+const PAST_DAY: i64 = -2_147_472_691;
 
 pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
     match kind {
@@ -240,12 +270,27 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
             _ => return Err(unreadable("a boolean", text)),
         }),
         Kind::Float | Kind::DecimalDouble => number(out, text)?,
-        Kind::DecimalString => json::string(out, utf8(text)?),
+        Kind::DecimalString => json::string(
+            out,
+            match text {
+                b"NaN" => "NAN",
+                b"Infinity" => "POSITIVE_INFINITY",
+                b"-Infinity" => "NEGATIVE_INFINITY",
+                _ => utf8(text)?,
+            },
+        ),
+        Kind::Money(decimal) => {
+            let plain: SmallVec<[u8; 32]> =
+                text.iter().copied().filter(|b| !matches!(b, b'$' | b',')).collect();
+            write(out, decimal, &plain)?;
+        }
+        Kind::Hstore => hstore(out, text).ok_or_else(|| unreadable("an hstore", text))?,
+        Kind::Point | Kind::Box | Kind::Polygon | Kind::Circle => shape(out, kind, text)?,
         Kind::DecimalPrecise(scale) => precise(out, *scale, text)?,
         Kind::Date => match time::date(text).ok_or_else(|| unreadable("a date", text))? {
             Endless::Value(days) => json::int(out, days),
-            Endless::Future => json::int(out, i32::MAX),
-            Endless::Past => json::int(out, i32::MIN),
+            Endless::Future => json::int(out, FUTURE_DAY),
+            Endless::Past => json::int(out, PAST_DAY),
         },
         Kind::TimeMs => json::int(out, time::time(text).ok_or_else(|| unreadable("a time", text))? / 1000),
         Kind::TimeUs => json::int(out, time::time(text).ok_or_else(|| unreadable("a time", text))?),
@@ -255,22 +300,37 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
             clock(out, us);
             out.extend_from_slice(b"Z\"");
         }
-        Kind::TimestampMs | Kind::TimestampUs => {
+        Kind::TimestampMs => {
+            let ms = match time::timestamp(text, false).ok_or_else(|| unreadable("a timestamp", text))? {
+                Endless::Value(us) => us.div_euclid(1000),
+                Endless::Future => FUTURE_MS,
+                Endless::Past => PAST_MS,
+            };
+            json::int(out, ms);
+        }
+        Kind::TimestampUs => {
             let us = match time::timestamp(text, false).ok_or_else(|| unreadable("a timestamp", text))? {
                 Endless::Value(us) => us,
-                Endless::Future => FUTURE_US,
-                Endless::Past => PAST_US,
+                Endless::Future => i64::MAX,
+                Endless::Past => i64::MIN,
             };
-            json::int(out, if *kind == Kind::TimestampMs { us.div_euclid(1000) } else { us });
+            json::int(out, us);
         }
-        Kind::TimestampTz => {
+        Kind::TimestampTz(digits) => {
             match time::timestamp(text, true).ok_or_else(|| unreadable("a timestamp with time zone", text))? {
                 Endless::Value(us) => {
                     out.push(b'"');
                     let (y, m, d) = time::civil(us.div_euclid(DAY_US));
                     date_text(out, y, m, d);
                     out.push(b'T');
-                    clock(out, us.rem_euclid(DAY_US));
+                    let us = us.rem_euclid(DAY_US);
+                    clock(out, us - us % 1_000_000);
+                    if *digits > 0 {
+                        out.push(b'.');
+                        let start = out.len();
+                        padded(out, us % 1_000_000, 6);
+                        out.truncate(start + usize::from(*digits));
+                    }
                     out.extend_from_slice(b"Z\"");
                 }
                 Endless::Future => out.extend_from_slice(b"\"infinity\""),
@@ -307,6 +367,110 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
         Kind::Bits => json::base64(out, &bits(text).ok_or_else(|| unreadable("bits", text))?),
         Kind::Array(element, delimiter) => array(out, element, *delimiter, text)?,
     }
+    Ok(())
+}
+
+/// `"a"=>"1", "b"=>NULL` as the text of a JSON object.
+fn hstore(out: &mut Vec<u8>, text: &[u8]) -> Option<()> {
+    fn quoted<'t>(text: &'t [u8], into: &mut Vec<u8>) -> Option<&'t [u8]> {
+        let mut rest = text.strip_prefix(b"\"")?;
+        let mut word = Vec::new();
+        loop {
+            let (b, after) = rest.split_first()?;
+            rest = after;
+            match b {
+                b'"' => break,
+                b'\\' => {
+                    let (escaped, after) = rest.split_first()?;
+                    word.push(*escaped);
+                    rest = after;
+                }
+                _ => word.push(*b),
+            }
+        }
+        json::string(into, std::str::from_utf8(&word).ok()?);
+        Some(rest)
+    }
+    let mut object = b"{".to_vec();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if object.len() > 1 {
+            object.push(b',');
+            rest = rest.strip_prefix(b", ")?;
+        }
+        rest = quoted(rest, &mut object)?.strip_prefix(b"=>")?;
+        object.push(b':');
+        if let Some(after) = rest.strip_prefix(b"NULL") {
+            object.extend_from_slice(b"null");
+            rest = after;
+        } else {
+            rest = quoted(rest, &mut object)?;
+        }
+    }
+    object.push(b'}');
+    json::string(out, std::str::from_utf8(&object).ok()?);
+    Some(())
+}
+
+/// Reads the numbers of `(1,2),(3,4)`, and also returns how they were printed.
+fn coordinates(text: &[u8]) -> Result<Vec<(f64, &str)>> {
+    utf8(text)?
+        .split(',')
+        .map(|part| {
+            let part = part.trim_matches(['(', ')', '<', '>']);
+            part.parse().map(|n| (n, part)).map_err(|_| unreadable("coordinates", text))
+        })
+        .collect()
+}
+
+/// "Well-known binary" of a shape, the standard form of the OGC: byte order, shape, then its numbers.
+fn wkb(out: &mut Vec<u8>, head: &[u32], numbers: impl Iterator<Item = f64>) {
+    let mut bytes = vec![1]; // lowest byte first
+    head.iter().for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
+    numbers.for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
+    out.extend_from_slice(b"\"wkb\":");
+    json::base64(out, &bytes);
+    out.extend_from_slice(b",\"srid\":null");
+}
+
+fn point(out: &mut Vec<u8>, (x, x_text): (f64, &str), (y, y_text): (f64, &str)) -> Result<()> {
+    out.extend_from_slice(b"{\"x\":");
+    number(out, x_text.as_bytes())?;
+    out.extend_from_slice(b",\"y\":");
+    number(out, y_text.as_bytes())?;
+    out.push(b',');
+    wkb(out, &[1], [x, y].into_iter());
+    out.push(b'}');
+    Ok(())
+}
+
+fn shape(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
+    let numbers = coordinates(text)?;
+    let (ring, name): (Vec<f64>, _) = match (kind, numbers.as_slice()) {
+        (Kind::Point, [x, y]) => return point(out, *x, *y),
+        (Kind::Circle, [x, y, (_, radius)]) => {
+            out.extend_from_slice(b"{\"center\":");
+            point(out, *x, *y)?;
+            out.extend_from_slice(b",\"radius\":");
+            number(out, radius.as_bytes())?;
+            out.push(b'}');
+            return Ok(());
+        }
+        (Kind::Box, [(x1, _), (y1, _), (x2, _), (y2, _)]) => {
+            (vec![*x1, *y1, *x1, *y2, *x2, *y2, *x2, *y1, *x1, *y1], "box")
+        }
+        // The last corner of a ring repeats the first.
+        (Kind::Polygon, all @ [first, second, ..]) if all.len().is_multiple_of(2) => {
+            (all.iter().chain([first, second]).map(|(n, _)| *n).collect(), "polygon")
+        }
+        _ => return Err(unreadable("a shape", text)),
+    };
+    out.push(b'{');
+    let corners = u32::try_from(ring.len() / 2).map_err(|_| unreadable("a shape", text))?;
+    wkb(out, &[3, 1, corners], ring.into_iter());
+    out.extend_from_slice(b",\"extensions\":{\"type\":");
+    json::string(out, name);
+    out.extend_from_slice(b"}}");
     Ok(())
 }
 
@@ -393,9 +557,20 @@ fn bits(text: &[u8]) -> Option<Vec<u8>> {
 
 fn precise(out: &mut Vec<u8>, scale: Option<i32>, text: &[u8]) -> Result<()> {
     if matches!(text, b"NaN" | b"Infinity" | b"-Infinity") {
-        return Err(ValueError::NotFinite { value: String::from_utf8_lossy(text).into() });
+        // Stopping would block every other row for one value that this format cannot hold.
+        SENT_AS_NULL.fetch_add(1, Relaxed);
+        out.extend_from_slice(b"null");
+        return Ok(());
     }
     let bad = || unreadable("a decimal", text);
+    // Without a scale in the column, 1.10 is sent as 1.1.
+    let text = if scale.is_none() && memchr::memchr(b'.', text).is_some() {
+        let end = text.iter().rposition(|b| *b != b'0').map_or(0, |at| at + 1);
+        let text = text.get(..end).unwrap_or_default();
+        text.strip_suffix(b".").unwrap_or(text)
+    } else {
+        text
+    };
     let negative = text.starts_with(b"-");
     let digits = text.strip_prefix(b"-").unwrap_or(text);
     let (whole, fraction) = match memchr::memchr(b'.', digits) {
@@ -558,17 +733,29 @@ mod tests {
             (Kind::Float, "NaN", "\"NaN\""),
             (Kind::Float, "1.", "error"),
             (Kind::DecimalString, "1.50", "\"1.50\""),
-            (Kind::DecimalString, "-Infinity", "\"-Infinity\""),
+            (Kind::DecimalString, "-Infinity", "\"NEGATIVE_INFINITY\""),
+            (Kind::DecimalDouble, "12", "12.0"),
+            (Kind::Float, "100", "100.0"),
+            (Kind::Money(Box::new(Kind::DecimalString)), "-$1,234.50", "\"-1234.50\""),
+            (Kind::Hstore, "", "\"{}\""),
+            (Kind::Hstore, r#""a"=>"1", "q\"k"=>NULL"#, r#""{\"a\":\"1\",\"q\\\"k\":null}""#),
+            (Kind::Hstore, r#""a"=>"1" "b"=>"2""#, "error"),
+            (Kind::Point, "(1.5,2)", r#"{"x":1.5,"y":2.0,"wkb":"AQEAAAAAAAAAAAD4PwAAAAAAAABA","srid":null}"#),
+            (Kind::Point, "(1.5)", "error"),
             (Kind::Date, "1970-01-02", "1"),
+            (Kind::Date, "infinity", "2146033979"),
             (Kind::TimeMs, "00:00:01.234567", "1234"),
             (Kind::TimeUs, "00:00:01.234567", "1234567"),
             (Kind::TimeTz, "03:04:05.6+05:30", "\"21:34:05.6Z\""),
             (Kind::TimestampUs, "1970-01-01 00:00:01", "1000000"),
             (Kind::TimestampMs, "1969-12-31 23:59:59.9995", "-1"),
-            (Kind::TimestampUs, "infinity", "9223372036825200000"),
-            (Kind::TimestampTz, "2026-01-02 03:04:05.000006+00", "\"2026-01-02T03:04:05.000006Z\""),
-            (Kind::TimestampTz, "2026-01-02 03:04:05.10+05:30", "\"2026-01-01T21:34:05.1Z\""),
-            (Kind::TimestampTz, "infinity", "\"infinity\""),
+            (Kind::TimestampMs, "infinity", "9223372036825200000"),
+            (Kind::TimestampUs, "-infinity", "-9223372036854775808"),
+            (Kind::TimestampTz(0), "2026-01-02 03:04:05+00", "\"2026-01-02T03:04:05Z\""),
+            (Kind::TimestampTz(3), "2026-01-02 03:04:05.5+00", "\"2026-01-02T03:04:05.500Z\""),
+            (Kind::TimestampTz(6), "2026-01-02 03:04:05.000006+00", "\"2026-01-02T03:04:05.000006Z\""),
+            (Kind::TimestampTz(6), "2026-01-02 03:04:05.10+05:30", "\"2026-01-01T21:34:05.100000Z\""),
+            (Kind::TimestampTz(6), "infinity", "\"infinity\""),
             (Kind::IntervalUs, "P1M", "2629800000000"),
             (Kind::IntervalText, "P1Y2M3DT4H5M6.7S", "\"P1Y2M3DT4H5M6.7S\""),
             (Kind::IntervalText, "PT-0.5S", "\"P0Y0M0DT0H0M-0.5S\""),
@@ -620,7 +807,9 @@ mod tests {
             assert_eq!(read(written(&fixed, text)), want, "{text}");
         }
         assert_eq!(written(&Kind::DecimalPrecise(None), "1.5"), r#"{"scale":1,"value":"Dw=="}"#);
-        assert_eq!(written(&fixed, "NaN"), "error");
+        assert_eq!(written(&Kind::DecimalPrecise(None), "1.50"), r#"{"scale":1,"value":"Dw=="}"#);
+        assert_eq!(written(&Kind::DecimalPrecise(None), "100"), r#"{"scale":0,"value":"ZA=="}"#);
+        assert_eq!(written(&fixed, "NaN"), "null");
     }
 
     #[test]
@@ -668,7 +857,7 @@ mod tests {
         #[test]
         fn garbage_gives_valid_json_or_an_error(bytes in "[-0-9{}\",\\\\ .:+eENULTPMSYDHx]{0,40}") {
             for kind in [Kind::Bool, Kind::Int, Kind::Float, Kind::Text, Kind::DecimalPrecise(Some(2)), Kind::DecimalPrecise(None), Kind::Date,
-                         Kind::TimeTz, Kind::TimestampTz, Kind::TimestampMs, Kind::IntervalUs, Kind::IntervalText, Kind::Base64, Kind::Bits,
+                         Kind::TimeTz, Kind::TimestampTz(6), Kind::Hstore, Kind::Circle, Kind::Polygon, Kind::Money(Box::new(Kind::DecimalPrecise(Some(2)))), Kind::TimestampMs, Kind::IntervalUs, Kind::IntervalText, Kind::Base64, Kind::Bits,
                          Kind::Array(Box::new(Kind::Float), b',')] {
                 let mut out = Vec::new();
                 if write(&mut out, &kind, bytes.as_bytes()).is_ok() {

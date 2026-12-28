@@ -38,6 +38,7 @@ pub struct Status {
     pub commits: AtomicU64,
     pub restarts: AtomicU64,
     pub truncates_ignored: AtomicU64,
+    pub values_as_null: AtomicU64,
     pub split_transactions: AtomicU64,
     /// Log bytes that Postgres has and Kafka does not have yet.
     pub lag_bytes: AtomicU64,
@@ -62,6 +63,7 @@ impl Status {
             commits: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
             truncates_ignored: AtomicU64::new(0),
+            values_as_null: AtomicU64::new(0),
             split_transactions: AtomicU64::new(0),
             lag_bytes: AtomicU64::new(0),
             delay_us: AtomicU64::new(0),
@@ -109,7 +111,7 @@ impl Status {
 
     /// Prometheus text lines: (name, kind, help, value).
     #[must_use]
-    pub fn metrics(&self) -> [(&'static str, &'static str, &'static str, f64); 10] {
+    pub fn metrics(&self) -> [(&'static str, &'static str, &'static str, f64); 11] {
         #[expect(clippy::cast_precision_loss, reason = "a gauge does not need more than 53 bits")]
         let n = |a: &AtomicU64| a.load(Relaxed) as f64;
         [
@@ -139,6 +141,12 @@ impl Status {
                 "counter",
                 "TRUNCATE commands that were not passed on",
                 n(&self.truncates_ignored),
+            ),
+            (
+                "walferry_values_as_null_total",
+                "counter",
+                "NaN and infinity values sent as null",
+                n(&self.values_as_null),
             ),
             (
                 "walferry_split_transactions_total",

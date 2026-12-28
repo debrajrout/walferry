@@ -60,14 +60,14 @@ impl std::str::FromStr for Lsn {
 pub struct Column {
     pub name: String,
     pub kind: Kind,
-    /// Part of the message key.
-    pub key: bool,
+    /// The place in the message key, if it is part of it.
+    pub key: Option<i32>,
     label: Vec<u8>, // `"name":`, ready to copy
 }
 
 impl Column {
     #[must_use]
-    pub fn new(name: &str, kind: Kind, key: bool) -> Self {
+    pub fn new(name: &str, kind: Kind, key: Option<i32>) -> Self {
         let mut label = Vec::with_capacity(name.len() + 3);
         json::string(&mut label, name);
         label.push(b':');
@@ -82,25 +82,41 @@ pub struct Table {
     pub name: String,
     pub topic: String,
     pub columns: Vec<Column>,
-    source: Vec<u8>,
+    /// The key's columns, in the order of the index. The order matters: the bytes of the key
+    /// choose the Kafka partition.
+    key: Vec<usize>,
+    /// The three fixed parts of the `source` field.
+    source: [Vec<u8>; 3],
 }
 
 impl Table {
     #[must_use]
     pub fn new(schema: &str, name: &str, prefix: &str, database: &str, columns: Vec<Column>) -> Self {
-        let mut source = b"\"source\":{\"version\":".to_vec();
-        json::string(&mut source, env!("CARGO_PKG_VERSION"));
-        source.extend_from_slice(b",\"connector\":\"postgresql\"");
-        for (label, value) in [("name", prefix), ("db", database), ("schema", schema), ("table", name)] {
-            source.push(b',');
-            json::string(&mut source, label);
-            source.push(b':');
-            json::string(&mut source, value);
-        }
+        let mut key: Vec<usize> =
+            columns.iter().enumerate().filter(|(_, c)| c.key.is_some()).map(|(i, _)| i).collect();
+        key.sort_by_key(|i| columns.get(*i).and_then(|c| c.key));
+        let named = |start: &[u8], pairs: &[(&str, &str)]| {
+            let mut out = start.to_vec();
+            for (label, value) in pairs {
+                out.push(b',');
+                json::string(&mut out, label);
+                out.push(b':');
+                json::string(&mut out, value);
+            }
+            out
+        };
+        let mut start = b"\"source\":{\"version\":".to_vec();
+        json::string(&mut start, env!("CARGO_PKG_VERSION"));
+        let source = [
+            named(&start, &[("connector", "postgresql"), ("name", prefix)]),
+            named(b"", &[("db", database)]),
+            named(b"", &[("schema", schema), ("table", name)]),
+        ];
         Self {
             schema: schema.to_owned(),
             name: name.to_owned(),
             topic: topic_name(prefix, schema, name),
+            key,
             columns,
             source,
         }
@@ -108,12 +124,12 @@ impl Table {
 
     #[must_use]
     pub fn has_key(&self) -> bool {
-        self.columns.iter().any(|c| c.key)
+        self.columns.iter().any(|c| c.key.is_some())
     }
 
     /// The key cells of a row, to see whether an update changed the key.
     pub fn key_cells<'r, 'a>(&'r self, row: &'r [Cell<'a>]) -> impl Iterator<Item = Cell<'a>> + use<'r, 'a> {
-        self.columns.iter().zip(row).filter(|(c, _)| c.key).map(|(_, cell)| *cell)
+        self.columns.iter().zip(row).filter(|(c, _)| c.key.is_some()).map(|(_, cell)| *cell)
     }
 
     fn error(&self, column: &Column, source: ValueError) -> EncodeError {
@@ -178,12 +194,13 @@ fn value(out: &mut Vec<u8>, kind: &Kind, cell: Cell<'_>) -> Result<(), ValueErro
 }
 
 /// Appends `"a":1,"b":2`, with no braces.
-fn fields(out: &mut Vec<u8>, table: &Table, row: &[Cell<'_>], keys_only: bool) -> Result<(), EncodeError> {
+fn fields<'a>(
+    out: &mut Vec<u8>,
+    table: &Table,
+    cells: impl Iterator<Item = (&'a Column, &'a Cell<'a>)>,
+) -> Result<(), EncodeError> {
     let mut first = true;
-    for (column, cell) in table.columns.iter().zip(row) {
-        if keys_only && !column.key {
-            continue;
-        }
+    for (column, cell) in cells {
         if !first {
             out.push(b',');
         }
@@ -201,7 +218,7 @@ pub fn key(out: &mut Vec<u8>, table: &Table, row: &[Cell<'_>]) -> Result<bool, E
         return Ok(false);
     }
     out.push(b'{');
-    fields(out, table, row, true)?;
+    fields(out, table, table.key.iter().filter_map(|i| Some((table.columns.get(*i)?, row.get(*i)?))))?;
     out.push(b'}');
     Ok(true)
 }
@@ -221,7 +238,7 @@ pub fn message(
         Format::Flat => {
             out.push(b'{');
             let row = after.or(before).unwrap_or_default();
-            fields(out, table, row, false)?;
+            fields(out, table, table.columns.iter().zip(row))?;
             out.extend_from_slice(if row.is_empty() { b"\"__op\":\"" } else { b",\"__op\":\"" });
             out.extend_from_slice(op.letter());
             out.extend_from_slice(b"\",\"__ts_ms\":");
@@ -237,7 +254,7 @@ pub fn message(
                 out.extend_from_slice(label);
                 if let Some(row) = row {
                     out.push(b'{');
-                    fields(out, table, row, false)?;
+                    fields(out, table, table.columns.iter().zip(row))?;
                     out.push(b'}');
                 } else {
                     out.extend_from_slice(b"null");
@@ -258,32 +275,43 @@ pub fn message(
 fn times(out: &mut Vec<u8>, us: i64) {
     out.extend_from_slice(b",\"ts_ms\":");
     json::int(out, us.div_euclid(1000));
+    fine_times(out, us);
+}
+
+fn fine_times(out: &mut Vec<u8>, us: i64) {
     out.extend_from_slice(b",\"ts_us\":");
     json::int(out, us);
     out.extend_from_slice(b",\"ts_ns\":");
     json::int(out, us.saturating_mul(1000));
 }
 
+/// The same fields in the same order as Debezium 3.8.
 fn source(out: &mut Vec<u8>, table: &Table, op: Op, origin: &Origin) {
-    out.extend_from_slice(&table.source);
-    times(out, origin.commit_us);
+    let [start, database, name] = &table.source;
+    out.extend_from_slice(start);
+    out.extend_from_slice(b",\"ts_ms\":");
+    json::int(out, origin.commit_us.div_euclid(1000));
     out.extend_from_slice(if op == Op::Read {
         b",\"snapshot\":\"incremental\"".as_slice()
     } else {
         b",\"snapshot\":\"false\""
     });
+    out.extend_from_slice(database);
     out.extend_from_slice(b",\"sequence\":\"[\\\"");
     json::int(out, origin.previous_commit.0);
     out.extend_from_slice(b"\\\",\\\"");
     json::int(out, origin.lsn.0);
-    out.extend_from_slice(b"\\\"]\",\"txId\":");
+    out.extend_from_slice(b"\\\"]\"");
+    fine_times(out, origin.commit_us);
+    out.extend_from_slice(name);
+    out.extend_from_slice(b",\"txId\":");
     match origin.xid {
         Some(xid) => json::int(out, xid),
         None => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"lsn\":");
     json::int(out, origin.lsn.0);
-    out.extend_from_slice(b",\"xmin\":null}");
+    out.extend_from_slice(b",\"xmin\":null,\"origin\":null,\"origin_lsn\":null}");
 }
 
 /// Under `REPLICA IDENTITY FULL` the old row holds the large values that the new row leaves out.
@@ -302,9 +330,9 @@ mod tests {
 
     fn table() -> Table {
         let columns = vec![
-            Column::new("id", Kind::Int, true),
-            Column::new("no\"te", Kind::Text, false),
-            Column::new("raw", Kind::Base64, false),
+            Column::new("id", Kind::Int, Some(1)),
+            Column::new("no\"te", Kind::Text, None),
+            Column::new("raw", Kind::Base64, None),
         ];
         Table::new("public", "orders $1", "shop", "db", columns)
     }
@@ -355,7 +383,7 @@ mod tests {
         assert!(key(&mut out, &table(), &[Cell::Text(b"1"), Cell::Null, Cell::Null]).unwrap());
         assert_eq!(out, br#"{"id":1}"#);
         assert_eq!(table().topic, "shop.public.orders__1");
-        let keyless = Table::new("s", "t", "p", "d", vec![Column::new("a", Kind::Int, false)]);
+        let keyless = Table::new("s", "t", "p", "d", vec![Column::new("a", Kind::Int, None)]);
         assert!(!key(&mut out, &keyless, &[Cell::Text(b"1")]).unwrap());
     }
 

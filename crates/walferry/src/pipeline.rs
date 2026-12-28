@@ -109,6 +109,22 @@ pub async fn supervise(
     }
 }
 
+/// Forgets a pipeline's progress and drops its slot, so that its next start copies every table again.
+pub async fn reset(kafka: &Kafka, cfg: &Pipeline) -> Result<()> {
+    let pg = pg::connect(&cfg.postgres).await?;
+    ensure!(pg::lock(&pg, &cfg.slot).await?, "the pipeline is running; stop it first");
+    let mut sink = Sink::open(kafka, cfg).await?;
+    sink.load_state().await?; // also creates the topic, if it is not there
+    // The slot goes first. If this stops halfway, the saved progress without a slot is noticed at the next start.
+    pg.execute(
+        "select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name = $1",
+        &[&cfg.slot],
+    )
+    .await
+    .with_context(|| format!("dropping slot {}", cfg.slot))?;
+    sink.clear_state().await
+}
+
 /// The Postgres transaction we are in the middle of.
 struct Tx {
     xid: u32,
@@ -262,7 +278,7 @@ async fn resume(
     let slot = pg::slot(pg, &cfg.slot).await?;
     let mut state = match (saved, slot) {
         (Some(state), slot) => {
-            let again = "changes are missing, so the tables must be copied again: drop the slot and run `walferry reset`";
+            let again = "changes are missing, so the tables must be copied again: run `walferry reset`";
             if state.system_id != server.system_id {
                 needs_person!(
                     "this is another Postgres server (id {}, was {}); {again}",
@@ -413,6 +429,15 @@ impl Engine<'_> {
     async fn housekeeping(&mut self) -> Result<()> {
         // Our lock lives on this connection. Without it another walferry may take over.
         ensure!(!self.pg.is_closed(), "lost the control connection to Postgres");
+        let nulls = types::SENT_AS_NULL.swap(0, Relaxed);
+        if nulls > 0 {
+            tracing::warn!(
+                pipeline = self.cfg.name,
+                nulls,
+                "NaN or infinity in a numeric column was sent as null; use decimals = \"string\" to keep it"
+            );
+            self.status.values_as_null.fetch_add(nulls, Relaxed);
+        }
         let end = self.stream.metrics().last_wal_end().as_u64();
         self.status.lag_bytes.store(end.saturating_sub(self.state.lsn.0), Relaxed);
         if self.tx.is_none()
@@ -612,16 +637,19 @@ impl Engine<'_> {
             return Ok(None);
         }
         pg::load_types(&self.pg, &mut self.catalog, r.columns.iter().map(|c| c.type_oid)).await?;
-        // With a full replica identity every column is marked, so the real key must be asked for.
-        let primary: Option<HashSet<String>> = if matches!(r.replica_identity, b'f' | b'n') {
-            let columns = pg::columns(&self.pg, r.oid).await?;
-            Some(columns.into_iter().filter(|c| c.key_position.is_some()).map(|c| c.name).collect())
-        } else {
-            None
-        };
+        let places: HashMap<String, i32> = pg::columns(&self.pg, r.oid)
+            .await?
+            .into_iter()
+            .filter_map(|c| Some((c.name, c.key_position?)))
+            .collect();
+        // The stream marks the key's columns but not their order. With a full replica identity it marks
+        // every column, so the real key must be asked for.
+        let asked = matches!(r.replica_identity, b'f' | b'n');
         let columns = r.columns.iter().map(|c| {
             let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
-            Column::new(&c.name, kind, primary.as_ref().map_or(c.identity, |p| p.contains(&c.name)))
+            let place = places.get(&c.name).copied();
+            let key = if asked { place } else { c.identity.then(|| place.unwrap_or(i32::MAX)) };
+            Column::new(&c.name, kind, key)
         });
         let table = Table::new(
             &r.schema,
@@ -711,9 +739,7 @@ impl Engine<'_> {
             columns.iter().enumerate().filter_map(|(i, c)| Some((c.key_position?, i, c))).collect();
         key.sort_by_key(|(position, ..)| *position);
         if key.is_empty() && rows_before > 0 {
-            needs_person!(
-                "{name} lost its primary key during its copy; drop the slot and run `walferry reset` to copy again"
-            );
+            needs_person!("{name} lost its primary key during its copy; run `walferry reset` to copy again");
         }
         let key_list = key.iter().map(|(_, _, c)| pg::ident(&c.name)).collect::<Vec<_>>().join(", ");
         let mut conditions = Vec::new();
@@ -753,7 +779,7 @@ impl Engine<'_> {
                 .iter()
                 .map(|c| {
                     let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
-                    Column::new(&c.name, kind, c.key_position.is_some())
+                    Column::new(&c.name, kind, c.key_position)
                 })
                 .collect(),
         );

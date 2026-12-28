@@ -19,7 +19,7 @@ use crate::types::{Catalog, PgType};
 /// The stream and the backfill must print values the same way, so both connections pin every
 /// setting that changes how a value looks.
 const SESSION: &str = "-c datestyle=ISO -c timezone=UTC -c intervalstyle=iso_8601 -c extra_float_digits=1 \
-     -c bytea_output=hex -c client_encoding=UTF8 -c search_path=pg_catalog \
+     -c bytea_output=hex -c client_encoding=UTF8 -c lc_monetary=C -c search_path=pg_catalog \
      -c statement_timeout=0 -c idle_in_transaction_session_timeout=0";
 
 #[must_use]
@@ -291,7 +291,8 @@ pub struct TableColumn {
     pub type_modifier: i32,
     /// Such as `numeric(12,2)`, for casts.
     pub type_name: String,
-    /// The place in the primary key, starting at 1.
+    /// The place in the key, starting at 1: the replica identity index if one was chosen, else the
+    /// primary key. Deletes carry only these columns.
     pub key_position: Option<i32>,
 }
 
@@ -299,8 +300,11 @@ pub async fn columns(client: &Client, table: u32) -> Result<Vec<TableColumn>> {
     let rows = client
         .query(
             "select a.attname::text, a.atttypid, a.atttypmod, format_type(a.atttypid, a.atttypmod),
-                    array_position(i.indkey::int2[], a.attnum) + 1 - array_lower(i.indkey::int2[], 1)
-             from pg_attribute a left join pg_index i on i.indrelid = a.attrelid and i.indisprimary
+                    k.place::int
+             from pg_attribute a join pg_class c on c.oid = a.attrelid
+             left join pg_index i on i.indrelid = c.oid and case c.relreplident when 'i' then i.indisreplident else i.indisprimary end
+             left join lateral unnest(i.indkey::int2[]) with ordinality k (attnum, place)
+                 on k.attnum = a.attnum and k.place <= i.indnkeyatts
              where a.attrelid = $1 and a.attnum > 0 and not a.attisdropped order by a.attnum",
             &[&table],
         )

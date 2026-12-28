@@ -238,6 +238,13 @@ impl Sink {
         }
     }
 
+    /// Forgets the saved progress.
+    pub async fn clear_state(&mut self) -> Result<()> {
+        let topic = self.state_topic.clone();
+        self.send(&topic, Some(STATE_KEY.as_bytes()), None).await?;
+        self.commit(None).await
+    }
+
     /// Makes everything sent so far final. With `state`, the progress becomes final in the same step.
     pub async fn commit(&mut self, state: Option<&[u8]>) -> Result<()> {
         // Without transactions the rows must be safe before the progress says so.

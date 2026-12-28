@@ -169,7 +169,8 @@ pub fn timestamp(text: &[u8], with_offset: bool) -> Option<Endless<i64>> {
         let us = t.time_us()?;
         let offset = if with_offset { t.offset_s()? } else { 0 };
         t.end()?;
-        days(year(y, bc), m, d).checked_mul(DAY_US)?.checked_add(us - offset * 1_000_000)
+        // Postgres allows years up to 294276, a little more than fits: such a value becomes the largest one.
+        Some(days(year(y, bc), m, d).saturating_mul(DAY_US).saturating_add(us - offset * 1_000_000))
     })
 }
 
@@ -254,12 +255,12 @@ mod tests {
         assert_eq!(timestamp(b"1970-01-01 00:00:01", false), Some(Endless::Value(1_000_000)));
         assert_eq!(timestamp(b"1969-12-31 23:59:59.999999", false), Some(Endless::Value(-1)));
         assert_eq!(timestamp(b"1970-01-01 05:30:00+05:30", true), Some(Endless::Value(0)));
-        // Postgres's last year does not fit in 64-bit microseconds since 1970: refuse, do not wrap.
+        // Postgres's last year does not fit in 64-bit microseconds since 1970: it must not wrap.
         assert_eq!(
             timestamp(b"294246-12-31 23:59:59.999999", false),
             Some(Endless::Value(9_223_371_244_799_999_999))
         );
-        assert_eq!(timestamp(b"294276-12-31 23:59:59.999999", false), None);
+        assert_eq!(timestamp(b"294276-12-31 23:59:59.999999", false), Some(Endless::Value(i64::MAX)));
         assert_eq!(timestamp(b"1970-01-01 00:00:01+00", false), None);
         assert_eq!(timestamp(b"1970-01-01 00:00:01", true), None);
     }

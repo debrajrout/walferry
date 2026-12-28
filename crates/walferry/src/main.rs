@@ -27,6 +27,8 @@ enum Command {
     Run { config: PathBuf },
     /// Read the configuration file and report mistakes, without connecting to anything.
     Check { config: PathBuf },
+    /// Forget the progress of one stopped pipeline and drop its slot. Its next start copies every table again.
+    Reset { config: PathBuf, pipeline: String },
 }
 
 async fn signal() {
@@ -72,6 +74,15 @@ fn main() -> Result<()> {
         Command::Check { config } => {
             let config = Config::load(&config)?;
             println!("ok: {} pipelines", config.pipelines.len());
+            Ok(())
+        }
+        Command::Reset { config, pipeline } => {
+            let config = Config::load(&config)?;
+            let Some(p) = config.pipelines.iter().find(|p| p.name == pipeline) else {
+                anyhow::bail!("there is no pipeline {pipeline:?} in the configuration");
+            };
+            tokio::runtime::Runtime::new()?.block_on(pipeline::reset(&config.kafka, p))?;
+            println!("{pipeline} starts from the beginning next time");
             Ok(())
         }
         Command::Run { config } => {

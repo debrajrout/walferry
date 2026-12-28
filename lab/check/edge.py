@@ -144,6 +144,24 @@ def lost_position():
 
 
 @test
+def reset():
+    """After a lost slot: `walferry reset` and a start bring everything back. It refuses while the pipeline runs."""
+    database("again", "create table t (id int primary key); create publication p for table t; insert into t select generate_series(1, 50);")
+    tool = Tool("again").start()
+    tool.copied()
+    run = lambda: sh("docker", "run", "--rm", "--network", f"{PROJECT}_default", "-v", f"{HERE / 'run' / tool.name}.toml:/etc/walferry.toml:ro",
+                     IMAGE, "reset", "/etc/walferry.toml", "again", check=False)
+    assert "stop it first" in run(), "reset of a running pipeline"
+    tool.stop()
+    sql("again", "select pg_drop_replication_slot('again'); insert into t values (51); delete from t where id = 1")
+    assert "from the beginning" in run()
+    tool.start().copied()
+    got = read("again.public.t")
+    eq(ops(got), "r" * 100)
+    eq([k["id"] for k, _ in got[50:]], list(range(2, 52)))
+
+
+@test
 def second_instance():
     """Two at once: the second waits. If the first hangs, the second takes over and the first can write nothing more."""
     database("twins", "create table t (id int primary key); create publication p for table t;")
