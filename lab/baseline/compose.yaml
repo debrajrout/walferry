@@ -46,4 +46,10 @@ services:
     cpuset: "0-1"
     command: ["--config", "/cfg", "--storage-path", "/state/df.db"]
     volumes: ["./run/deltaforge:/cfg:ro", "state:/state"]
+  walferry:
+    profiles: [walferry]
+    image: walferry:dev
+    cpuset: "0-1"
+    volumes: ["./run/walferry.toml:/etc/walferry.toml:ro"]
+    ports: ["127.0.0.1:18083:8083"]
 volumes: { state: {} }

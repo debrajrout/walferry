@@ -78,6 +78,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.context("a Kafka call was interrupted")
 }
 
+/// Waits until Kafka has every message.
+///
+/// The library's own `flush` sleeps in steps of 100 ms unless every single message reports back, and we
+/// turned those reports off because they cost CPU. So ask often instead. Each call also tells the
+/// senders not to wait for fuller batches.
+fn drain(producer: &ThreadedProducer<Reports>, limit: Duration) -> Result<(), KafkaError> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match producer.flush(Duration::ZERO) {
+            Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            other => return other,
+        }
+    }
+}
+
 pub struct Sink {
     producer: ThreadedProducer<Reports>,
     admin: AdminClient<DefaultClientContext>,
@@ -261,6 +278,7 @@ impl Sink {
         if self.transactional {
             let p = self.producer.clone();
             let result = blocking(move || {
+                drain(&p, Duration::from_secs(120))?;
                 let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
                     match p.commit_transaction(Duration::from_secs(30)) {
@@ -284,7 +302,7 @@ impl Sink {
 
     async fn flush(&self) -> Result<()> {
         let p = self.producer.clone();
-        blocking(move || p.flush(Duration::from_secs(120))).await?.context("waiting for Kafka")?;
+        blocking(move || drain(&p, Duration::from_secs(120))).await?.context("waiting for Kafka")?;
         self.producer.context().check()
     }
 

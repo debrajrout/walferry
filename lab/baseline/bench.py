@@ -11,7 +11,7 @@ One cell = one tool setting x one workload, on fresh containers:
 A number from a cell that fails step 5 is reported as FAIL, never as a speed.
 """
 import argparse, http.client, json, pathlib, shutil, socket, subprocess, sys, threading, time, urllib.request
-from confluent_kafka import Consumer, TopicPartition
+from confluent_kafka import Consumer, KafkaError, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
 HERE = pathlib.Path(__file__).parent
@@ -33,7 +33,7 @@ def sh(*cmd, env=None, stdin=None, check=True):
 def compose(*args, heap=""):
     import os
     return sh("docker", "compose", "--progress", "quiet", "-f", str(HERE / "compose.yaml"),
-              "--profile", "debezium", "--profile", "deltaforge", *args, env={**os.environ, "HEAP": heap})
+              "--profile", "debezium", "--profile", "deltaforge", "--profile", "walferry", *args, env={**os.environ, "HEAP": heap})
 
 
 def psql(db, sql):
@@ -158,6 +158,62 @@ spec:
                "--storage-path", "/state/df.db")
 
 
+class Walferry:
+    heap, service = "", "walferry"
+
+    def __init__(self, delivery):
+        self.name, self.delivery = f"walferry {delivery}", delivery
+
+    def topic(self, i):
+        return f"w{i}.public.orders"
+
+    def create(self, n):
+        pass
+
+    def prepare(self, n):
+        text = '[http]\nlisten = "0.0.0.0:8083"\n[kafka]\nbrokers = "kafka:9092"\n'
+        for i in range(n):
+            text += f"""[[pipeline]]
+name = "p{i}"
+slot = "slot{i}"
+publication = "bench_pub"
+topic_prefix = "w{i}"
+backfill = "never"
+delivery = "{self.delivery}"
+postgres = {{ host = "postgres", database = "b{i}", user = "postgres", password = "lab", tls = "disable" }}
+"""
+        (RUN / "walferry.toml").write_text(text)
+
+    def sent(self):
+        """Transactions leave extra records in the topic, so its offsets cannot be counted."""
+        with urllib.request.urlopen("http://127.0.0.1:18083/status", timeout=5) as r:
+            return sum(p["changes"] for p in json.load(r))
+
+
+class Reader(threading.Thread):
+    """Reads committed rows as they become visible, and notes how long that took."""
+
+    def __init__(self, topics):
+        super().__init__(daemon=True)
+        self.c = Consumer({"bootstrap.servers": BROKER, "log_level": 0, "group.id": "live", "fetch.wait.max.ms": 5,
+                           "isolation.level": "read_committed"})
+        self.c.assign([TopicPartition(t, 0, self.c.get_watermark_offsets(TopicPartition(t, 0), timeout=10)[1]) for t in topics])
+        ahead = []
+        for _ in range(9):  # the containers' clock against ours
+            a = time.time()
+            there = int(sh("docker", "exec", f"{PROJECT}-postgres-1", "date", "+%s%N")) / 1e9
+            ahead.append((time.time() - a, there - (a + time.time()) / 2))
+        self.ahead, self.delays, self.on = min(ahead)[1], [], True
+        self.start()
+
+    def run(self):
+        while self.on:
+            for m in self.c.consume(500, timeout=0.005):
+                if not m.error() and m.value():
+                    now = time.time() + self.ahead
+                    self.delays.append(now * 1000 - int(json.loads(m.value())["after"]["written_us"]) / 1000)
+
+
 def slots_active(n):
     return psql("postgres", "select count(*) from pg_replication_slots where active").strip() == str(n)
 
@@ -172,23 +228,21 @@ def total_messages(topics):
 
 def read_topic(topic):
     """Every row event as (append time ms, id, version, written at us), in topic order."""
-    c = Consumer({"bootstrap.servers": BROKER, "log_level": 0, "group.id": "r", "enable.auto.commit": False,
+    c = Consumer({"bootstrap.servers": BROKER, "log_level": 0, "group.id": "r", "enable.auto.commit": False, "enable.partition.eof": True,
                   "fetch.max.bytes": 50_000_000, "max.partition.fetch.bytes": 50_000_000})
-    tp = TopicPartition(topic, 0, 0)
-    end = c.get_watermark_offsets(tp, timeout=10)[1]
-    c.assign([tp])
-    out, pos = [], 0
-    while pos < end:
+    c.assign([TopicPartition(topic, 0, 0)])
+    out = []
+    while True:
         for m in c.consume(5000, timeout=10) or [None]:
+            if m is not None and m.error() and m.error().code() == KafkaError._PARTITION_EOF:
+                c.close()
+                return out
             if m is None or m.error():
-                raise RuntimeError(f"{topic}: stopped at {pos} of {end}: {m and m.error()}")
-            pos = m.offset() + 1
+                raise RuntimeError(f"{topic}: cannot read: {m and m.error()}")
             value = json.loads(m.value()) if m.value() else {}
             after = value.get("payload", value).get("after")  # some tools wrap the event in "payload"
             if after:
                 out.append((m.timestamp()[1], int(after["id"]), int(after["version"]), int(after["written_us"])))
-    c.close()
-    return out
 
 
 def check(events, rows):
@@ -247,11 +301,12 @@ def cell(tool, workload, n):
         ts = [threading.Thread(target=psql, args=(f"b{i}", fill)) for i in range(n)]
         [t.start() for t in ts]; [t.join() for t in ts]
 
-        before = total_messages(topics)
+        count = (lambda: before + tool.sent()) if tool.service == "walferry" else (lambda: total_messages(topics))
+        before = n if tool.service == "walferry" else total_messages(topics)
         want = before + rows // per_tx * per_tx * n
         sh("docker", "start", box)
         stats = Stats(box)
-        wait("the backlog", lambda: total_messages(topics) >= want, 240)
+        wait("the backlog", lambda: count() >= want, 240)
         time.sleep(1.2)
         res["catch_up_peak_mb"], res["catch_up_cpu_s"] = round(max(stats.mem)), round(stats.cpu[-1], 1)
         mark = len(stats.mem)
@@ -262,6 +317,7 @@ def cell(tool, workload, n):
         def steady(i):
             sh("docker", "exec", "-i", f"{PROJECT}-postgres-1", "pgbench", "-n", "-U", "postgres", "-f", "/dev/stdin",
                "-c", "2", "-R", str(RATE / 2 / n), "-T", str(RATE_SECONDS), f"b{i}", stdin=script)
+        reader = Reader(topics) if tool.service == "walferry" else None
         started = time.time() * 1000
         ts = [threading.Thread(target=steady, args=(i,)) for i in range(n)]
         [t.start() for t in ts]; [t.join() for t in ts]
@@ -273,10 +329,13 @@ def cell(tool, workload, n):
         final = [versions(i) for i in range(n)]
         want = sum(len(r) + sum(r.values()) for r in final)
         try:
-            wait("the last events", lambda: total_messages(topics) >= want, 30)
+            wait("the last events", lambda: count() >= want, 30)
         except TimeoutError:
             pass  # the check below reports exactly what is missing
         stats.stop()
+        if reader:
+            time.sleep(1)
+            reader.on = False
 
         drained, latency, bad = [], [], {}
         for i, t in enumerate(topics):
@@ -288,6 +347,8 @@ def cell(tool, workload, n):
         seconds = (max(drained) - min(drained)) / 1000
         res |= {"rows_per_s": round(len(drained) / seconds), "mb_per_s": round(len(drained) * size / seconds / 1e6, 1),
                 "p50_ms": round(pct(latency, .5)), "p99_ms": round(pct(latency, .99)), "steady_events": len(latency), **bad}
+        if reader:
+            res |= {"visible_p50_ms": round(pct(reader.delays, .5)), "visible_p99_ms": round(pct(reader.delays, .99))}
         res["ok"] = not (bad["lost"] or bad["out_of_order"] or bad["unknown"])
     except Exception as e:
         res |= {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
@@ -310,7 +371,7 @@ def main():
         for c in a.cells.split(","):
             w, n = c.split(":")
             start = time.time()
-            r = cell(Debezium(t.split(":")[1], t.endswith(":tuned")) if t.startswith("debezium") else DeltaForge(), w, int(n))
+            r = cell(Walferry(t.split(":")[1]) if t.startswith("walferry") else Debezium(t.split(":")[1], t.endswith(":tuned")) if t.startswith("debezium") else DeltaForge(), w, int(n))
             r["cell_s"] = round(time.time() - start)
             print(json.dumps(r), flush=True)
             with open(a.out, "a") as f:
