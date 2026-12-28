@@ -1,0 +1,118 @@
+# Correctness checker and crash tests
+
+This lab checks that a Postgres to Kafka tool loses, repeats or reorders no change. It runs the tool in
+Docker, changes the data in Postgres, stops or kills the tool and the servers now and then, and then
+compares what Postgres says with what is in Kafka, row by row.
+
+The checker is a separate Python program. It shares no code with the connector.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `crash.py` | Runs one scenario and stops or kills the tool while it works. Then it compares the result. |
+| `edge.py` | 15 special cases, one after the other on one stack. |
+| `same.py` | Checks that walferry and Debezium write the same message for the same change. |
+| `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. |
+| `test_check.py` | Tests of the checker itself. It must catch each kind of damage. |
+| `compare.py`, `history.py`, `values.py` | Helpers: the expected history, the comparison and the value reading. |
+| `compose.yaml`, `walferry.toml` | The Postgres 17 and Kafka 4.1.1 stack, and a walferry config for the lab. |
+
+### `crash.py`
+
+Scenarios:
+
+- `copy`: one `COPY` of many rows in one transaction. Its rows can share one WAL position.
+- `mix`: inserts, updates, deletes, changed keys, large values and rollbacks, from many sessions.
+- `fill`: the same kind of work, while the tool copies the rows that existed before it started.
+
+Main options: `--tool walferry|debezium`, `--version` (Debezium version, default `3.8.0.Final`),
+`--rows`, `--stops` (default 4), `--how kill|stop|both|restart`, `--servers` (also crash Postgres and
+Kafka now and then), `--cpus` (slows walferry, so more kills land in the middle of work), `--seed`.
+
+### `edge.py`
+
+Odd situations, one after the other. Run all, or name the cases you want.
+
+- `lost_position`: a missing change stops the pipeline with a clear message. It never looks healthy.
+- `reset`: after a lost slot, `walferry reset` and a new start bring the data back. Reset refuses while the
+  pipeline runs.
+- `second_instance`: a second copy of a pipeline waits. If the first one hangs, the second takes over, and
+  the first can write nothing more.
+- `altered_tables`: columns are added, dropped, renamed and retyped, and the primary key changes, while
+  walferry streams. Each message matches the table as it was at that moment.
+- `altered_while_copying`: columns are added and dropped during a 150,000-row copy. All rows arrive with
+  their final values.
+- `partitions_and_filters`: a partitioned table, a row filter and a column list. Only the published rows and
+  columns are sent.
+- `keyless_and_truncate`: tables without a primary key, a unique index used as key, and `REPLICA IDENTITY
+  FULL`. `TRUNCATE` is only counted and logged.
+- `quiet_table_busy_server`: a published table is quiet while other tables get many writes. The slot still
+  moves, so Postgres can drop old log files.
+- `large_rows`: 20 MB and 30 MB text values arrive intact. An unchanged large value in an update arrives as
+  Debezium's placeholder text.
+- `huge_transaction`: 2 million rows in one transaction, in a 256 MB container, without a restart.
+- `table_added_later`: a table added to the publication while walferry runs is copied, including the rows of
+  a transaction that was open at that time.
+- `at_least_once`: four hard kills during inserts. Every row still arrives. Repeats are allowed in this mode.
+- `encrypted`: TLS to Postgres. A wrong or unknown certificate is refused on both connections, with
+  `verify-full`.
+- `odd_names`: spaces, quotes, dashes and non-ASCII letters in schema, table and column names. The topic for
+  `"Order Lines"` is `Order_Lines`.
+- `text_keys`: a table keyed by text, number and uuid, with tricky sort orders, `NaN` and `Infinity`. The
+  copy neither skips nor repeats rows.
+
+### `same.py`
+
+Walferry and Debezium read the same changes, and every message must be the same, field by field. The
+known differences are listed on purpose in `DIFFERENT`, each with its reason.
+
+### `gate.py`
+
+Runs three labs side by side, each with one scenario. Each run of `copy` has 15 kills. Each run of `mix`
+has 25 stops and `fill` has 12, both with server crashes. Each run starts on a fresh stack. It stops when the total
+reaches `--stops` (default 1000), or at the first failed run. Results go to `run/gate.jsonl`. The log of a
+failed run goes to `run/`.
+
+### `test_check.py`
+
+Unit tests of the comparison. They feed it exact copies and damaged copies of a history, and check that
+the damage is found.
+
+## Running it
+
+You need Docker with Compose, and Python 3 with the packages in `lab/requirements.txt`
+(`confluent-kafka`).
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r lab/requirements.txt
+docker build -t walferry:dev .            # from the repository root, once per code change
+```
+
+Run these from the repository root:
+
+```sh
+python -m unittest discover lab/check            # checker tests, no containers
+LAB=5 python lab/check/edge.py                   # all 15 cases
+LAB=5 python lab/check/edge.py reset lost_position
+LAB=7 python lab/check/same.py                   # walferry and Debezium messages
+python lab/check/crash.py copy --stops 15 --how kill
+python lab/check/crash.py mix --servers --stops 25
+python lab/check/gate.py --stops 1000            # long run, three labs at once
+```
+
+To test Debezium, add `--tool debezium --version 3.8.0.Final` (or another version) to `crash.py`.
+The Debezium image is built from `lab/baseline/connect`.
+
+`LAB=<number>` sets the lab's own names and ports: Docker project `walferry-check<number>`, Kafka on
+`29092+<number>`, and the tool on `28083+<number>`. Labs with different numbers can run side by side.
+`LAB` defaults to 0 for `crash.py`, 5 for `edge.py` and 7 for `same.py`.
+
+Each `crash.py` run prints one JSON line at the end: whether it passed, how many stops of each kind it
+made, and how many changes it checked.
+
+## Results
+
+- With 300,000 rows in one `COPY` and 20 restarts, Debezium 3.6.0 lost 570 rows. The bug is fixed in later
+  versions. Debezium 3.8.0 passes the same test.

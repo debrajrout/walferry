@@ -19,7 +19,7 @@ def test(fn):
 class Tool:
     """One walferry container, for one pipeline with its own database."""
 
-    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m"):
+    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m", tls='tls = "disable"', files=()):
         self.db, self.name, self.port = db or name, f"{PROJECT}-{name}-{port}", 28200 + LAB * 10 + port
         self.config = f"""
 [http]
@@ -33,10 +33,10 @@ publication = "p"
 topic_prefix = "{self.db}"
 backfill = "{backfill}"
 tables = {json.dumps(list(tables))}
-postgres = {{ host = "postgres", database = "{self.db}", user = "postgres", password = "lab", tls = "disable" }}
+postgres = {{ host = "postgres", database = "{self.db}", user = "postgres", password = "lab", {tls} }}
 {extra}
 """
-        self.memory = memory
+        self.memory, self.files = memory, files
 
     def start(self, wait_for="running"):
         sh("docker", "rm", "-f", self.name, check=False)
@@ -44,7 +44,8 @@ postgres = {{ host = "postgres", database = "{self.db}", user = "postgres", pass
         file.parent.mkdir(exist_ok=True)
         file.write_text(self.config)
         sh("docker", "run", "-d", "--name", self.name, "--network", f"{PROJECT}_default", "--memory", self.memory, "-p",
-           f"127.0.0.1:{self.port}:8083", "-v", f"{file}:/etc/walferry.toml:ro", IMAGE)
+           f"127.0.0.1:{self.port}:8083", "-v", f"{file}:/etc/walferry.toml:ro",
+           *[x for f in self.files for x in ("-v", f"{f}:/{f.name}:ro")], IMAGE)
         if wait_for:
             self.wait(wait_for)
         return self
@@ -329,6 +330,40 @@ def at_least_once():
     sql("alo", "insert into t values (0)")
     wait("the last row", lambda: any(k["id"] == 0 for k, _ in read("alo.public.t")), 60, 1)
     eq(len({k["id"] for k, _ in read("alo.public.t")}), 45001)
+
+
+@test
+def encrypted():
+    """TLS to Postgres: a wrong or unknown certificate must be refused, on both connections."""
+    database("tls", "create table t (id int primary key); insert into t values (1); create publication p for table t;")
+    make = """cd /var/lib/postgresql/data && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj /CN=lab-ca 2>/dev/null &&
+        for n in postgres other; do openssl req -newkey rsa:2048 -nodes -keyout $n.key -out $n.csr -subj /CN=$n 2>/dev/null &&
+        printf "subjectAltName=DNS:$n\\nbasicConstraints=critical,CA:FALSE\\n" > $n.ext &&
+        openssl x509 -req -in $n.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile $n.ext -out $n.crt 2>/dev/null; done; chmod 600 *.key; cat ca.crt"""
+    ca = HERE / "run" / "ca.crt"
+    ca.write_text(sh("docker", "exec", "-u", "postgres", f"{PROJECT}-postgres-1", "bash", "-c", make))
+
+    def serve(name):
+        psql(f"alter system set ssl_cert_file = '{name}.crt'; alter system set ssl_key_file = '{name}.key'; alter system set ssl = on;")
+        psql("select pg_reload_conf()")
+        time.sleep(1)
+    try:
+        serve("postgres")
+        strict = 'tls = "verify-full", ca_file = "/ca.crt"'
+        good = Tool("tls", 0, tls=strict, files=[ca]).start()
+        eq(len(arrives("tls.public.t", 1)), 1)
+        eq(sql("tls", "select count(*) from pg_stat_ssl s join pg_stat_activity a using (pid) where a.application_name = 'walferry' and s.ssl"), "2")
+        good.stop()
+        unknown = Tool("tls", 1, tls='tls = "verify-full"').start("retrying")
+        assert "certificate" in unknown.status()["error"].lower(), unknown.status()
+        unknown.stop()
+        Tool("tls", 2, tls='tls = "require"').start().stop()
+        serve("other")
+        wrong = Tool("tls", 3, tls=strict, files=[ca]).start("retrying")
+        assert "certificate" in wrong.status()["error"].lower(), wrong.status()
+    finally:
+        psql("alter system reset all")
+        psql("select pg_reload_conf()")
 
 
 @test

@@ -16,25 +16,34 @@ Postgres --WAL--> [reader] -> [decoder] -> [encoder] -> [Kafka producer] --> Kaf
              +---- "safe up to here" <--- [saved position] <----+
 ```
 
-- **Position** = commit LSN + number of the change inside its transaction. An LSN alone is not enough: rows written by
-  one `COPY` can share it.
+- **Position** = the end of the last whole transaction that was sent. An unfinished transaction is always sent
+  again from its first change after a restart, so no change number inside a transaction is needed. The one
+  exception is a very long transaction, which is committed to Kafka in parts (see the README).
 - **Postgres is told "done" only after** Kafka has the data and the position is saved.
-- **At least once**, in order per row. Each message carries its position, so readers can remove repeats.
-- **Backfill** reads chunks by primary key while streaming continues, and can resume. It writes nothing to the source.
-- **Memory** has a limit per pipeline and for the process. Large transactions go to disk, not to memory.
-- **A lost slot, an unknown type or an unreadable value stops the pipeline** with a clear error. Nothing is skipped silently.
+- **Delivery** is `exactly_once` by default: rows and position go to Kafka in one transaction, and readers use
+  `read_committed`. `at_least_once` has no transactions, so a crash can repeat the newest changes.
+- **Backfill** reads chunks by primary key while streaming continues, and can resume.
+  It writes nothing to the source.
+- **Memory** has a fixed limit per pipeline (`buffer_mb`, or the largest allowed message if that is more: 65 MB by default). walferry does not write large
+  transactions to disk. Postgres sends a transaction only after it commits, so walferry streams it through
+  a fixed buffer. Two million rows in one transaction passed in a 256 MB container.
+- **A lost slot or an unreadable value stops the pipeline** with a clear error. Nothing is skipped silently.
+  An unknown type is written as the text Postgres prints for it. It does not stop the pipeline.
 
 ## Phases
 
-| Phase | Work | Gate |
-|---|---|---|
-| 0. Baseline | Measure Debezium and DeltaForge on the same load | Is a new tool still worth building? |
-| 1. Checker | Compare Postgres with Kafka row by row | It finds a known data-loss bug in an old Debezium, and passes the fixed version |
-| 2. Streaming | Reader, decoder, position, Kafka, types | 1,000+ random kills: nothing lost or wrong |
-| 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests |
-| 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields |
-| 5. Hardening | Failover, slot loss, broker outage, 7-day run, fuzzing | No open data bug |
-| 6. Release | Docs, repeatable benchmark, signed images | v0.1 |
+| Phase | Work | Gate | Status |
+|---|---|---|---|
+| 0. Baseline | Measure Debezium and DeltaForge on the same load | Is a new tool still worth building? | Done |
+| 1. Checker | Compare Postgres with Kafka row by row | It finds a known data-loss bug in an old Debezium, and passes the fixed version | Done |
+| 2. Streaming | Reader, decoder, position, Kafka, types | 1,000+ random kills: nothing lost or wrong | Code done; the 1,000-stop gate is running |
+| 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests | Done, except re-reading large values |
+| 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields | Done for JSON (no Avro) |
+| 5. Hardening | Failover, slot loss, broker outage, 7-day run, fuzzing | No open data bug | Partly |
+| 6. Release | Docs, repeatable benchmark, signed images | v0.1 | Not started |
+
+Results of the checks and the benchmark are in [lab/check/README.md](../lab/check/README.md) and
+[lab/baseline/README.md](../lab/baseline/README.md).
 
 A ClickHouse writer that needs no JVM is a separate, later project.
 
