@@ -1,0 +1,13 @@
+[http]
+listen = "0.0.0.0:8083"
+
+[kafka]
+brokers = "kafka:9092"
+
+[[pipeline]]
+name = "check"
+slot = "tool"
+publication = "p"
+topic_prefix = "t"
+postgres = { host = "postgres", database = "postgres", user = "postgres", password = "lab", tls = "disable" }
+types = { decimals = "string", times = "adaptive_time_microseconds" }

@@ -1,6 +1,7 @@
 //! Writes JSON text straight into a byte buffer, without building values in between.
 
 /// Which bytes JSON does not allow as they are inside a string.
+#[expect(clippy::indexing_slicing, reason = "runs while compiling, where a mistake is a compile error")]
 const ESCAPE: [bool; 256] = {
     let mut table = [false; 256];
     let mut i = 0;

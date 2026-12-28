@@ -255,7 +255,10 @@ mod tests {
         assert_eq!(timestamp(b"1969-12-31 23:59:59.999999", false), Some(Endless::Value(-1)));
         assert_eq!(timestamp(b"1970-01-01 05:30:00+05:30", true), Some(Endless::Value(0)));
         // Postgres's last year does not fit in 64-bit microseconds since 1970: refuse, do not wrap.
-        assert_eq!(timestamp(b"294246-12-31 23:59:59.999999", false), Some(Endless::Value(9_223_371_244_799_999_999)));
+        assert_eq!(
+            timestamp(b"294246-12-31 23:59:59.999999", false),
+            Some(Endless::Value(9_223_371_244_799_999_999))
+        );
         assert_eq!(timestamp(b"294276-12-31 23:59:59.999999", false), None);
         assert_eq!(timestamp(b"1970-01-01 00:00:01+00", false), None);
         assert_eq!(timestamp(b"1970-01-01 00:00:01", true), None);

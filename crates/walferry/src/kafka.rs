@@ -1,0 +1,281 @@
+//! The Kafka side: messages and progress, written together.
+
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::client::{ClientContext, DefaultClientContext};
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer as _, ConsumerContext};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::message::{DeliveryResult, Message as _};
+use rdkafka::producer::{BaseRecord, Producer as _, ProducerContext, ThreadedProducer};
+use rdkafka::{Offset, TopicPartitionList};
+
+use crate::config::{Delivery, Kafka, Pipeline};
+
+const STATE_KEY: &str = "state";
+
+/// Remembers the first message Kafka refused. librdkafka only reports failures to us.
+#[derive(Default)]
+struct Reports {
+    failed: Mutex<Option<String>>,
+}
+
+impl ClientContext for Reports {}
+
+/// librdkafka also reports "end of partition" as an error, which is what we wait for.
+struct Reader;
+
+impl ClientContext for Reader {
+    fn error(&self, e: KafkaError, reason: &str) {
+        if !matches!(e, KafkaError::Global(RDKafkaErrorCode::PartitionEOF)) {
+            tracing::warn!(error = %e, reason, "Kafka");
+        }
+    }
+}
+
+impl ConsumerContext for Reader {}
+
+impl ProducerContext for Reports {
+    type DeliveryOpaque = ();
+
+    fn delivery(&self, result: &DeliveryResult<'_>, (): ()) {
+        if let Err((e, message)) = result {
+            let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+            failed.get_or_insert_with(|| format!("topic {}: {e}", message.topic()));
+        }
+    }
+}
+
+impl Reports {
+    fn check(&self) -> Result<()> {
+        match &*self.failed.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(e) => bail!("Kafka did not take a message: {e}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn client(cfg: &Kafka) -> Result<ClientConfig> {
+    let mut c = ClientConfig::new();
+    c.set("bootstrap.servers", &cfg.brokers).set("client.id", "walferry");
+    for (key, value) in &cfg.options {
+        c.set(key, value);
+    }
+    for (key, name) in &cfg.options_env {
+        c.set(key, std::env::var(name).with_context(|| format!("environment variable {name}"))?);
+    }
+    Ok(c)
+}
+
+/// Runs a blocking librdkafka call away from the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.context("a Kafka call was interrupted")
+}
+
+pub struct Sink {
+    producer: ThreadedProducer<Reports>,
+    admin: AdminClient<DefaultClientContext>,
+    kafka: Kafka,
+    state_topic: String,
+    transactional: bool,
+    open: bool,
+    known_topics: HashSet<String>,
+}
+
+impl Sink {
+    /// Connects, and locks out any older walferry that still writes for this pipeline.
+    pub async fn open(kafka: &Kafka, pipeline: &Pipeline) -> Result<Self> {
+        let transactional = pipeline.delivery == Delivery::ExactlyOnce;
+        let mut c = ClientConfig::new();
+        // Defaults that the user may change.
+        c.set("compression.type", "lz4").set("linger.ms", "5").set("batch.size", "1000000");
+        for (key, value) in client(kafka)?.config_map() {
+            c.set(key, value);
+        }
+        c.set("acks", "all")
+            .set("enable.idempotence", "true")
+            // The same choice of partition as Kafka's Java clients.
+            .set("partitioner", "murmur2_random")
+            .set("queue.buffering.max.kbytes", (pipeline.buffer_mb * 1024).to_string())
+            .set("queue.buffering.max.messages", "1000000")
+            .set("delivery.report.only.error", "true");
+        if transactional {
+            c.set("transactional.id", format!("walferry-{}", pipeline.name))
+                .set("transaction.timeout.ms", "600000");
+        }
+        let producer: ThreadedProducer<Reports> =
+            c.create_with_context(Reports::default()).context("Kafka settings")?;
+        let sink = Self {
+            producer,
+            admin: client(kafka)?.create().context("Kafka settings")?,
+            kafka: kafka.clone(),
+            state_topic: format!("{}.{}", kafka.state_topic, pipeline.name),
+            transactional,
+            open: false,
+            known_topics: HashSet::new(),
+        };
+        if transactional {
+            let p = sink.producer.clone();
+            blocking(move || p.init_transactions(Duration::from_secs(60)))
+                .await?
+                .context("starting Kafka transactions")?;
+        }
+        Ok(sink)
+    }
+
+    async fn create(&self, topic: &str, partitions: i32, options: &[(&str, &str)]) -> Result<()> {
+        let mut new = NewTopic::new(topic, partitions, TopicReplication::Fixed(self.kafka.replication));
+        for (key, value) in options {
+            new = new.set(key, value);
+        }
+        let timeout = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
+        for result in self.admin.create_topics([&new], &timeout).await.context("creating topics")? {
+            match result {
+                Ok(_) => tracing::info!(topic, "created the topic"),
+                Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+                Err((
+                    _,
+                    e @ (RDKafkaErrorCode::TopicAuthorizationFailed
+                    | RDKafkaErrorCode::ClusterAuthorizationFailed),
+                )) => {
+                    tracing::warn!(topic, error = %e, "no right to create topics; it must exist already");
+                }
+                Err((_, e)) => bail!("creating topic {topic}: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a topic for rows if it is not there yet.
+    pub async fn ensure_topic(&mut self, topic: &str) -> Result<()> {
+        if !self.known_topics.contains(topic) {
+            self.create(topic, self.kafka.partitions, &[]).await?;
+            self.known_topics.insert(topic.to_owned());
+        }
+        Ok(())
+    }
+
+    /// The last saved progress. Each pipeline has its own topic with one partition: once older
+    /// writers are locked out, no open transaction can hide the newest record.
+    pub async fn load_state(&self) -> Result<Option<Vec<u8>>> {
+        self.create(&self.state_topic, 1, &[("cleanup.policy", "compact")]).await?;
+        let consumer: BaseConsumer<Reader> = client(&self.kafka)?
+            .set("group.id", format!("walferry-read-{}", self.state_topic))
+            .set("enable.auto.commit", "false")
+            .set("isolation.level", "read_committed")
+            .set("enable.partition.eof", "true")
+            .set("fetch.wait.max.ms", "20")
+            .create_with_context(Reader)?;
+        let topic = self.state_topic.clone();
+        blocking(move || {
+            let mut from = TopicPartitionList::new();
+            from.add_partition_offset(&topic, 0, Offset::Beginning)?;
+            consumer.assign(&from)?;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut last = None;
+            while Instant::now() < deadline {
+                match consumer.poll(Duration::from_millis(500)) {
+                    None => {}
+                    Some(Err(KafkaError::PartitionEOF(_))) => return Ok(last),
+                    // A topic that was just created can take a moment to appear.
+                    Some(Err(KafkaError::MessageConsumption(RDKafkaErrorCode::UnknownTopicOrPartition))) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                    Some(Ok(m)) if m.key() == Some(STATE_KEY.as_bytes()) => {
+                        last = m.payload().map(<[u8]>::to_vec);
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            Err(anyhow!("timed out reading {topic}"))
+        })
+        .await?
+        .context("reading the saved progress")
+    }
+
+    /// Hands one message to librdkafka, which sends it in the background. Waits if its memory is full.
+    pub async fn send(&mut self, topic: &str, key: Option<&[u8]>, value: Option<&[u8]>) -> Result<()> {
+        if self.transactional && !self.open {
+            self.producer.begin_transaction().context("starting a Kafka transaction")?;
+        }
+        self.open = true;
+        let mut record = BaseRecord::<[u8], [u8]>::to(topic);
+        record.key = key;
+        record.payload = value;
+        loop {
+            match self.producer.send(record) {
+                Ok(()) => return Ok(()),
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
+                    self.producer.context().check()?;
+                    record = back;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge), back)) => bail!(
+                    "a row for topic {topic} is {} bytes, more than message.max.bytes; raise it in [kafka.options] and on the topic",
+                    back.payload.map_or(0, <[u8]>::len)
+                ),
+                Err((e, _)) => {
+                    self.producer.context().check()?;
+                    return Err(e).with_context(|| format!("sending to {topic}"));
+                }
+            }
+        }
+    }
+
+    /// Makes everything sent so far final. With `state`, the progress becomes final in the same step.
+    pub async fn commit(&mut self, state: Option<&[u8]>) -> Result<()> {
+        // Without transactions the rows must be safe before the progress says so.
+        if !self.transactional && self.open {
+            self.flush().await?;
+        }
+        if let Some(state) = state {
+            let topic = self.state_topic.clone();
+            self.send(&topic, Some(STATE_KEY.as_bytes()), Some(state)).await?;
+        }
+        if !self.open {
+            return Ok(());
+        }
+        if self.transactional {
+            let p = self.producer.clone();
+            let result = blocking(move || {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                loop {
+                    match p.commit_transaction(Duration::from_secs(30)) {
+                        // The outcome is not known yet; asking again is safe and gives the same answer.
+                        Err(KafkaError::Transaction(e)) if e.is_retriable() && Instant::now() < deadline => {}
+                        other => return other,
+                    }
+                }
+            })
+            .await?;
+            if let Err(e) = result {
+                self.producer.context().check()?;
+                return Err(e).context("committing to Kafka");
+            }
+        } else {
+            self.flush().await?;
+        }
+        self.open = false;
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<()> {
+        let p = self.producer.clone();
+        blocking(move || p.flush(Duration::from_secs(120))).await?.context("waiting for Kafka")?;
+        self.producer.context().check()
+    }
+
+    /// Gives up the messages that are not committed.
+    pub async fn abort(&mut self) {
+        if self.transactional && self.open {
+            let p = self.producer.clone();
+            if let Ok(Err(e)) = blocking(move || p.abort_transaction(Duration::from_secs(10))).await {
+                tracing::debug!(error = %e, "could not abort; the next start does it");
+            }
+        }
+        self.open = false;
+    }
+}

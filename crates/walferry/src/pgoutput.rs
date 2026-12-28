@@ -157,10 +157,22 @@ pub enum Old<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     Relation(Relation),
-    Insert { relation: u32, new: Tuple<'a> },
-    Update { relation: u32, old: Option<Old<'a>>, new: Tuple<'a> },
-    Delete { relation: u32, old: Old<'a> },
-    Truncate { relations: Vec<u32> },
+    Insert {
+        relation: u32,
+        new: Tuple<'a>,
+    },
+    Update {
+        relation: u32,
+        old: Option<Old<'a>>,
+        new: Tuple<'a>,
+    },
+    Delete {
+        relation: u32,
+        old: Old<'a>,
+    },
+    Truncate {
+        relations: Vec<u32>,
+    },
     /// `Type` and `Origin` messages, which carry nothing we need.
     Ignored,
 }
@@ -278,7 +290,9 @@ mod tests {
         assert!(matches!(decode(&data).unwrap(), Message::Update { old: None, .. }));
 
         let data = message(b'U', &[(b'K', &key), (b'N', &new)]);
-        let Message::Update { old: Some(Old::Key(old)), new: got, .. } = decode(&data).unwrap() else { panic!() };
+        let Message::Update { old: Some(Old::Key(old)), new: got, .. } = decode(&data).unwrap() else {
+            panic!()
+        };
         assert_eq!(old.cells().collect::<Vec<_>>(), key);
         assert_eq!(got.cells().collect::<Vec<_>>(), new);
 

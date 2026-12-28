@@ -3,16 +3,20 @@
 
   copy: one COPY of many rows in one transaction (its rows can share a WAL position)
   mix:  inserts, updates, deletes, changed keys, large values and rollbacks from many sessions
+  fill: the same work, while the tool copies the rows that existed before it started
 """
 import argparse, json, os, pathlib, random, subprocess, sys, threading, time, urllib.request
-from confluent_kafka import Consumer, TopicPartition
+from confluent_kafka import Consumer, KafkaError, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
-from compare import compare
+from compare import compare, compare_tables, final_state
 from history import Change, parse
 from values import from_debezium, from_postgres
 
 HERE = pathlib.Path(__file__).parent
-PROJECT, BROKER, REST = "walferry-check", "127.0.0.1:29092", "http://127.0.0.1:28083"
+# LAB lets several labs run side by side.
+LAB = int(os.environ.get("LAB", "0"))
+PROJECT, KAFKA_PORT, TOOL_PORT = "walferry-check" + (str(LAB) if LAB else ""), 29092 + LAB, 28083 + LAB
+BROKER, REST = f"127.0.0.1:{KAFKA_PORT}", f"http://127.0.0.1:{TOOL_PORT}"
 KEYS = {"public.orders": ["id"], "public.marker": ["id"]}
 # No default here may be volatile (such as clock_timestamp): COPY would then write one log
 # record per row, rows would no longer share a WAL position, and the copy test would prove nothing.
@@ -29,7 +33,7 @@ def sh(*cmd, stdin=None, env=None, check=True):
     p = subprocess.run(cmd, capture_output=True, text=True, input=stdin, env={**os.environ, **(env or {})})
     if check and p.returncode:
         raise RuntimeError(f"{' '.join(cmd[:9])}: {(p.stderr or p.stdout)[-1500:]}")
-    return p.stdout
+    return p.stdout or ("" if check else p.stderr)
 
 
 def psql(sql, check=True):
@@ -62,17 +66,21 @@ class Topic:
     def end(self):
         return self.c.get_watermark_offsets(self.tp, timeout=5)[1]
 
-    def read(self):
-        end, pos, out = self.end(), 0, []
-        self.c.assign([self.tp])
-        while pos < end:
-            for m in self.c.consume(5000, timeout=10) or [None]:
+    def read(self, isolation):
+        """Kafka transactions leave gaps in the offsets, so read until Kafka says that this is the end."""
+        c = Consumer({"bootstrap.servers": BROKER, "group.id": "check", "log_level": 0, "isolation.level": isolation,
+                      "enable.partition.eof": True})
+        c.assign([self.tp])
+        out = []
+        while True:
+            for m in c.consume(5000, timeout=10) or [None]:
+                if m is not None and m.error() and m.error().code() == KafkaError._PARTITION_EOF:
+                    c.close()
+                    return out
                 if m is None or m.error():
-                    raise RuntimeError(f"stopped at {pos} of {end}: {m and m.error()}")
-                pos = m.offset() + 1
+                    raise RuntimeError(f"cannot read the topic: {m and m.error()}")
                 if m.value():  # None is a tombstone
                     out.append(json.loads(m.value()))
-        return out
 
 
 def truth(types):
@@ -95,45 +103,88 @@ def delivered(messages, types):
     return out
 
 
-def task_running():
-    return [t["state"] for t in api("/connectors/c/status")["tasks"]] == ["RUNNING"]
+def slot_active():
+    return psql("select active from pg_replication_slots where slot_name = 'tool'").strip() == "t"
 
 
-def start_tool(first):
-    sh("docker", "start", f"{PROJECT}-tool-1")
-    wait("the tool", lambda: api("/connectors") == ([] if first else ["c"]), 90, 0.5)
-    if first:
-        api("/connectors", {"name": "c", "config": {
-            "connector.class": "io.debezium.connector.postgresql.PostgresConnector", "database.hostname": "postgres",
-            "database.port": "5432", "database.user": "postgres", "database.password": "lab", "database.dbname": "postgres",
-            "plugin.name": "pgoutput", "slot.name": "tool", "publication.name": "p", "publication.autocreate.mode": "disabled",
-            "topic.prefix": "t", "snapshot.mode": "no_data", "decimal.handling.mode": "string", "binary.handling.mode": "base64",
-            "time.precision.mode": "adaptive_time_microseconds"}})
-    wait("streaming", lambda: psql("select active from pg_replication_slots where slot_name = 'tool'").strip() == "t", 60, 0.3)
+class Debezium:
+    service = "debezium"
 
+    def __init__(self, version):
+        self.name = f"debezium {version}"
 
-def stop_tool(how):
-    """kill: power loss. stop: a normal stop, where the tool saves its last position first.
-    restart: the same as stop, but only for the pipeline inside the running process (fast, so many fit in one run)."""
-    if how == "restart":
+    def running(self):
+        return [t["state"] for t in api("/connectors/c/status")["tasks"]] == ["RUNNING"]
+
+    def start(self, first):
+        sh("docker", "start", f"{PROJECT}-debezium-1")
+        wait("the tool", lambda: api("/connectors") == ([] if first else ["c"]), 90, 0.5)
+        if first:
+            api("/connectors", {"name": "c", "config": {
+                "connector.class": "io.debezium.connector.postgresql.PostgresConnector", "database.hostname": "postgres",
+                "database.port": "5432", "database.user": "postgres", "database.password": "lab", "database.dbname": "postgres",
+                "plugin.name": "pgoutput", "slot.name": "tool", "publication.name": "p", "publication.autocreate.mode": "disabled",
+                "topic.prefix": "t", "snapshot.mode": "no_data", "decimal.handling.mode": "string", "binary.handling.mode": "base64",
+                "time.precision.mode": "adaptive_time_microseconds"}})
+        wait("streaming", slot_active, 60, 0.3)
+
+    def restart(self):
         req = urllib.request.Request(REST + "/connectors/c/tasks/0/restart", b"", {"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req, timeout=30).read()
-        return
+
+
+class Walferry:
+    service, name = "walferry", "walferry"
+
+    def running(self):
+        return api("/status")[0]["phase"] == "running"
+
+    def start(self, first):
+        sh("docker", "start", f"{PROJECT}-walferry-1")
+        wait("the tool", self.running, 60)
+
+    def restart(self):
+        sh("docker", "restart", "-t", "30", f"{PROJECT}-walferry-1")
+
+
+def stop_tool(tool, how):
+    """kill: power loss. stop: a normal stop, where the tool saves its last position first.
+    restart: a stop and a start in one step, so that many fit in one run."""
+    if how == "restart":
+        return tool.restart()
     if how == "stop":
-        sh("docker", "stop", "-t", "30", f"{PROJECT}-tool-1")
+        sh("docker", "stop", "-t", "30", f"{PROJECT}-{tool.service}-1")
     else:
-        sh("docker", "kill", "-s", "KILL", f"{PROJECT}-tool-1")
+        sh("docker", "kill", "-s", "KILL", f"{PROJECT}-{tool.service}-1")
     # Postgres notices a dead client on its next send; do not let the old session hold the slot.
     psql("select pg_terminate_backend(active_pid) from pg_replication_slots where slot_name = 'tool' and active", check=False)
 
 
-def copy(rows):
-    psql(f"""copy (select g, g % 97, 'new', g / 100.0, g / 3.0, g % 2 = 0, '{{"a": 1}}', null, null, current_date
-                   from generate_series(1, {rows}) g) to '/tmp/rows';
-             copy orders (id, customer, status, amount, ratio, paid, tags, big, raw, day) from '/tmp/rows';""")
+def rows_sql(first, last):
+    # From a file: rows that COPY writes together share a WAL position.
+    return f"""copy (select g, g % 97, 'new', g / 100.0, g / 3.0, g % 2 = 0, '{{"a": 1}}', null, null, current_date
+                     from generate_series({first}, {last}) g) to '/tmp/rows';
+               copy orders (id, customer, status, amount, ratio, paid, tags, big, raw, day) from '/tmp/rows';"""
 
 
-def session(n, stop, count):
+def copies(size, stop, count):
+    """One large COPY after another, so that there is always one to interrupt."""
+    first = 1
+    ahead = f"""select pg_current_wal_flush_lsn() - confirmed_flush_lsn > {size * 100}
+                from pg_replication_slots where slot_name = 'tool'"""
+    while not stop.is_set():
+        try:
+            if psql(ahead).strip() == "t":  # keep the next one ready, but do not build up a pile
+                time.sleep(.1)
+                continue
+            psql(rows_sql(first, first + size - 1))
+            count.append(size)
+        except RuntimeError:  # Postgres was crashed on purpose, maybe just after the commit
+            time.sleep(.3)
+        first += size
+
+
+def session(n, stop, count, spread=0):
     """Random work on this session's own keys, so sessions do not wait for each other."""
     rnd = random.Random(n)
     while not stop.is_set():
@@ -141,7 +192,7 @@ def session(n, stop, count):
         for _ in range(20):
             sql.append("begin;")
             for _ in range(rnd.randint(1, 6)):
-                k, v, r = n * 1000 + rnd.randint(1, 200), rnd.randint(1, 10**6), rnd.random()
+                k, v, r = n * 1000 + rnd.randint(1, 200) + 6000 * rnd.randint(0, spread), rnd.randint(1, 10**6), rnd.random()
                 big = f"repeat(md5('{v}'), 200)"
                 if r < .35:
                     sql.append(f"insert into orders (id, customer, status, amount, paid, tags, big) values ({k}, {v}, 'n', {v}/100.0, true, "
@@ -157,69 +208,132 @@ def session(n, stop, count):
                 else:
                     sql.append(f"delete from orders where id in ({k}, {k + 500});")
             sql.append("rollback;" if rnd.random() < .1 else "commit;")
-        psql("\n".join(sql))
-        count.append(20)
+        try:
+            psql("\n".join(sql))
+            count.append(20)
+        except RuntimeError:  # Postgres was crashed on purpose; what was committed is in its log
+            time.sleep(.3)
+
+
+def crash_server(name):
+    """The server dies without any goodbye and comes back; the tool must recover by itself."""
+    sh("docker", "kill", "-s", "KILL", f"{PROJECT}-{name}-1")
+    sh("docker", "start", f"{PROJECT}-{name}-1")
+
+
+def real_table(types):
+    names = list(types)
+    text = psql("select json_build_array(" + ", ".join(f'"{n}"::text' for n in names) + ") from orders")
+    rows = [{n: from_postgres(types[n], v) for n, v in zip(names, json.loads(line))} for line in text.splitlines()]
+    return {(r["id"],): r for r in rows}
 
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("scenario", choices=["copy", "mix"])
+    a.add_argument("scenario", choices=["copy", "mix", "fill"])
+    a.add_argument("--tool", choices=["walferry", "debezium"], default="walferry")
     a.add_argument("--version", default="3.8.0.Final")
-    a.add_argument("--rows", type=int, default=300_000)
+    a.add_argument("--rows", type=int, default=300_000, help="rows of one COPY, or rows that exist before the tool starts")
     a.add_argument("--stops", type=int, default=4)
     a.add_argument("--how", choices=["kill", "stop", "both", "restart"], default="both")
+    a.add_argument("--servers", action="store_true", help="also crash Postgres and Kafka now and then")
+    a.add_argument("--cpus", default=None, help="for walferry; slow means more kills land in the middle of something")
+    a.add_argument("--seed", type=int, default=None)
     a = a.parse_args()
-    env = {"DEBEZIUM_VERSION": a.version}
-    dc = lambda *args: sh("docker", "compose", "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args, env=env)
+    seed = a.seed if a.seed is not None else random.randrange(10**6)
+    rnd = random.Random(seed)
+    ours = a.tool == "walferry"
+    env = {"DEBEZIUM_VERSION": a.version, "WALFERRY_CPUS": a.cpus or {"copy": "0.3", "mix": "2", "fill": "0.2"}[a.scenario],
+           "KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT)}
+    tool = Walferry() if ours else Debezium(a.version)
+    dc = lambda *args: sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args, env=env)
     began = time.time()
     dc("down", "-v", "--remove-orphans")
     try:
-        dc("build", "-q", "tool")
+        if not ours:
+            dc("build", "-q", tool.service)
         dc("up", "-d", "--wait", "postgres", "kafka")
-        dc("up", "--no-start", "tool")
+        dc("up", "--no-start", "--no-build", tool.service)
         psql(SCHEMA + "select pg_create_logical_replication_slot('referee', 'test_decoding');")
         admin = AdminClient({"bootstrap.servers": BROKER, "log_level": 0})
         for f in admin.create_topics([NewTopic(f"t.public.{t}", 1, 1) for t in ("orders", "marker")]).values():
             f.result(30)
         orders, marker = Topic("t.public.orders"), Topic("t.public.marker")
-        start_tool(first=True)
-        stopped = []
-        if a.scenario == "copy":
-            threading.Thread(target=copy, args=(a.rows,), daemon=True).start()
-            for n in range(a.stops):
-                goal = a.rows * (n + 1) // (a.stops + 2)
-                wait("part of the copy", lambda: orders.end() >= goal and task_running(), 90, 0.02)
-                how = a.how if a.how != "both" else ("stop", "kill")[n % 2]
-                stop_tool(how)
-                stopped.append(f"{how} at {orders.end()}")
-                if how != "restart":
-                    start_tool(first=False)
+        if a.scenario == "fill":
+            psql(rows_sql(1, a.rows))
+        stop, count, stopped, busy = threading.Event(), [], [], 0
+        if a.scenario == "copy" and ours:
+            work = [threading.Thread(target=copies, args=(a.rows, stop, count))]
+        elif a.scenario == "copy":
+            work = [threading.Thread(target=psql, args=(rows_sql(1, a.rows),))]
         else:
-            stop, count = threading.Event(), []
-            work = [threading.Thread(target=session, args=(n, stop, count)) for n in range(6)]
+            work = [threading.Thread(target=session, args=(n, stop, count, 30 if a.scenario == "fill" else 0)) for n in range(6)]
+        if a.scenario == "fill":
             [w.start() for w in work]
-            for n in range(a.stops):
-                time.sleep(random.uniform(1, 4))
-                how = a.how if a.how != "both" else ("stop", "kill")[n % 2]
-                stop_tool(how)
-                stopped.append(f"{how} at {orders.end()}")
-                if how != "restart":
-                    start_tool(first=False)
-            time.sleep(2)
-            stop.set()
-            [w.join() for w in work]
+        tool.start(first=True)
+        if a.scenario != "fill":
+            [w.start() for w in work]
+        for n in range(a.stops):
+            if a.scenario == "copy" and not ours:
+                goal = a.rows * (n + 1) // (a.stops + 2)
+                wait("part of the copy", lambda: orders.end() >= goal and tool.running(), 90, 0.02)
+            else:
+                before = orders.end()
+                wait("new rows", lambda: orders.end() > before, 90, 0.02)
+                time.sleep(rnd.uniform(0, {"copy": 2, "mix": 1.5, "fill": .8}[a.scenario]))
+            how = a.how if a.how != "both" else rnd.choice(["stop", "kill", "kill"])
+            if ours and a.scenario == "fill":
+                busy += '"copying"' in json.dumps(api("/status"))
+            stop_tool(tool, how)
+            stopped.append(how)
+            if a.servers and rnd.random() < .15:
+                name = rnd.choice(["postgres", "kafka"])
+                if rnd.random() < .5 and how != "restart":  # while the tool is down, or while it runs
+                    crash_server(name)
+                    tool.start(first=False)
+                else:
+                    if how != "restart":
+                        tool.start(first=False)
+                    crash_server(name)
+                stopped.append(name)
+            elif how != "restart":
+                tool.start(first=False)
+        time.sleep(1)
+        stop.set()
+        [w.join() for w in work]
         # When this row arrives, everything before it was delivered or lost.
-        psql("insert into marker values (1)")
+        wait("Postgres", lambda: psql("insert into marker values (1) on conflict do nothing; select 1").strip() == "1", 60)
         wait("the marker row", lambda: marker.end() >= 1, 120)
         time.sleep(1)
         if a.scenario == "copy":
             per_lsn = float(psql("select count(*) / count(distinct lsn)::float from pg_logical_slot_peek_changes('referee', null, null)"))
             if per_lsn < 5:
                 raise RuntimeError(f"the test is not valid: only {per_lsn:.1f} rows share a WAL position")
-        types = {}
+        types, copied = {}, a.scenario == "fill"
         want = truth(types)
-        res = compare(want, delivered(orders.read(), types))
-        res = {"tool": f"debezium {a.version}", "scenario": a.scenario, "ok": not res["bad"], "stopped": stopped, **res}
+        # Readers that see rows before the tool commits them may see repeats, but never a gap or an old end.
+        res = compare(want, delivered(orders.read("read_uncommitted"), types), copied)
+        ok, once = not res["bad"], {}
+        if ours:  # readers of committed rows only must see each change exactly once
+            events = delivered(orders.read("read_committed"), types)
+            once = compare(want, events, copied, once=True)
+            table = compare_tables(real_table(types), final_state(events))
+            ok = ok and not once["bad"] and not (table["missing"] or table["extra"] or table["different"])
+            ok = ok and (copied or once["events"] == once["changes"])
+            res["repeated"] = res["events"] - once["events"]
+            copies_seen = sum(e.op == "r" for e in events)
+            once = {"committed_events": once["events"], "copied": copies_seen, "committed_bad": once["bad"],
+                    "committed_examples": once["examples"][:2], "table": table, "restarts": api("/status")[0]["restarts"]}
+            if copied:
+                once["stops_while_copying"] = busy
+            # A run in which nothing was interrupted proves nothing.
+            if a.stops and "kill" in stopped and not (busy if copied else res["repeated"]):
+                raise RuntimeError(f"the test is not valid: no kill interrupted anything: {res}")
+        ways = {w: stopped.count(w) for w in dict.fromkeys(stopped)}
+        res = {"tool": tool.name, "scenario": a.scenario, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
+    except Exception:
+        print(sh("docker", "logs", "--tail", "25", f"{PROJECT}-{tool.service}-1", check=False)[-5000:], file=sys.stderr)
+        raise
     finally:
         dc("down", "-v", "--remove-orphans")
     res["seconds"] = round(time.time() - began)

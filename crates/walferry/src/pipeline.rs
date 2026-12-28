@@ -1,0 +1,770 @@
+//! One pipeline: Postgres to Kafka.
+//!
+//! The rules that keep it correct:
+//!
+//! 1. Postgres is told "done" only after Kafka has the rows *and* our saved position.
+//! 2. After a restart a transaction is sent again from its first change. We never skip changes
+//!    inside a transaction, so no saved position can point past something that was not sent.
+//! 3. Backfill and stream take turns in one task. A chunk is read only while the stream stands
+//!    still, and only from a snapshot that shows every transaction we already sent. So a copied
+//!    row can never be older than a change that readers already have.
+//! 4. Anything unexpected ends the run. The next run starts again from the saved position.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use futures_util::{FutureExt as _, TryStreamExt as _};
+use pgwire_replication::{ReplicationClient, ReplicationEvent};
+use tokio::sync::watch;
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+use crate::config::{Backfill, Kafka, Pipeline};
+use crate::event::{self, Column, Format, Lsn, Op, Origin, Row, Table};
+use crate::kafka::Sink;
+use crate::pg::{self, Published, Snapshot};
+use crate::pgoutput::{self, Cell, Message, Old, Relation};
+use crate::state::{Copy, State};
+use crate::status::{Phase, Status};
+use crate::types::{self, Catalog};
+
+/// A failure that trying again cannot fix.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NeedsPerson(pub String);
+
+macro_rules! needs_person {
+    ($($arg:tt)*) => { return Err(anyhow::Error::new(NeedsPerson(format!($($arg)*)))) };
+}
+
+/// Commit at least this often while the stream is busy.
+const BATCH_TIME: Duration = Duration::from_millis(100);
+const BATCH_RECORDS: u64 = 100_000;
+/// How often an idle pipeline saves its position, so that Postgres can drop old log files.
+const IDLE_SAVE: Duration = Duration::from_secs(10);
+/// A single transaction that takes longer is committed to Kafka in parts (Kafka's own limit is 10 minutes).
+const SPLIT_AFTER: Duration = Duration::from_secs(240);
+/// Aim for chunks of this size, whatever the width of the rows.
+const CHUNK_BYTES: usize = 8 << 20;
+const CHUNK_ROWS: usize = 20_000;
+
+/// Microseconds from 1970 to 2000, where Postgres starts to count.
+const PG_EPOCH_US: i64 = 946_684_800_000_000;
+
+fn now_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .unwrap_or(0)
+}
+
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|s| *s).await;
+}
+
+/// Runs a pipeline until `shutdown`, starting it again after failures.
+pub async fn supervise(
+    kafka: Kafka,
+    cfg: Pipeline,
+    status: Arc<Status>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut wait = Duration::from_secs(1);
+    while !*shutdown.borrow() {
+        let started = Instant::now();
+        status.set(Phase::Starting, None);
+        // A separate task, so that even a panic only ends this run and not the program.
+        let run = {
+            let (kafka, cfg, status, shutdown) =
+                (kafka.clone(), cfg.clone(), Arc::clone(&status), shutdown.clone());
+            tokio::spawn(async move { Box::pin(run(&kafka, &cfg, &status, shutdown)).await })
+        };
+        let error = match run.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e,
+            Err(e) => anyhow!("a bug in walferry ended the run: {e}"),
+        };
+        if error.is::<NeedsPerson>() {
+            tracing::error!(pipeline = cfg.name, "stopped, a person must act: {error:#}");
+            status.set(Phase::Stopped, Some(format!("{error:#}")));
+            stopped(&mut shutdown).await;
+            return;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            wait = Duration::from_secs(1);
+        }
+        status.restarts.fetch_add(1, Relaxed);
+        status.set(Phase::Retrying, Some(format!("{error:#}")));
+        tracing::warn!(pipeline = cfg.name, wait_s = wait.as_secs(), "failed, will start again: {error:#}");
+        tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// The Postgres transaction we are in the middle of.
+struct Tx {
+    xid: u32,
+    commit_us: i64,
+}
+
+/// A table whose existing rows are being copied.
+struct Copying {
+    table: Published,
+    /// Sessions that wrote to the table before its changes were sure to be in the stream.
+    writers: HashSet<String>,
+    rows_per_chunk: usize,
+}
+
+struct Engine<'a> {
+    cfg: &'a Pipeline,
+    status: &'a Status,
+    pg: Client,
+    sink: Sink,
+    stream: ReplicationClient,
+    state: State,
+    catalog: Catalog,
+    /// Tables by id. `None` is a table we were told to leave out.
+    tables: HashMap<u32, Option<Arc<Table>>>,
+    tx: Option<Tx>,
+    /// Where the last whole transaction ended.
+    position: Lsn,
+    previous_commit: Lsn,
+    commit_us: i64,
+    /// Records since the last Kafka commit, and when the first of them came.
+    records: u64,
+    batch_started: Instant,
+    last_commit: Instant,
+    last_save: Instant,
+    /// Sent transactions that a new snapshot may not show yet.
+    unseen: Vec<u32>,
+    to_copy: VecDeque<String>,
+    copying: Option<Copying>,
+    copy_not_before: Instant,
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+async fn run(kafka: &Kafka, cfg: &Pipeline, status: &Status, shutdown: watch::Receiver<bool>) -> Result<()> {
+    let pg = pg::connect(&cfg.postgres).await?;
+    let server = pg::server(&pg).await?;
+    ensure!(pg::lock(&pg, &cfg.slot).await?, "another walferry is running this pipeline");
+    let tables = publication(&pg, cfg).await?;
+    // Only after we hold the lock: this locks out the previous writer for good.
+    let sink = Sink::open(kafka, cfg).await?;
+    let saved = sink.load_state().await?.map(|b| State::read(&b)).transpose()?;
+    let state = resume(&pg, cfg, &server, saved, &tables).await?;
+
+    let start = state.lsn;
+    let config = pg::replication_config(&cfg.postgres, &cfg.slot, &cfg.publication, start)?;
+    let mut stream = ReplicationClient::connect(config).await.context("starting the change stream")?;
+    stream.wait_started().await.context("starting the change stream")?;
+    tracing::info!(pipeline = cfg.name, position = %start, tables = tables.len(), "streaming");
+
+    let to_copy = state
+        .tables
+        .iter()
+        .filter(|(_, c)| matches!(c, Copy::Copying { .. }))
+        .map(|(t, _)| t.clone())
+        .collect();
+    let now = Instant::now();
+    let mut engine = Engine {
+        cfg,
+        status,
+        unseen: pg::waiting_for_replica(&pg).await?,
+        pg,
+        sink,
+        stream,
+        catalog: Catalog::new(),
+        tables: HashMap::new(),
+        tx: None,
+        position: start,
+        previous_commit: start,
+        commit_us: 0,
+        records: 0,
+        batch_started: now,
+        last_commit: now,
+        // The first idle moment saves the state, so that a later start can notice a lost slot.
+        last_save: now.checked_sub(IDLE_SAVE).unwrap_or(now),
+        to_copy,
+        copying: None,
+        copy_not_before: now,
+        key: Vec::with_capacity(256),
+        value: Vec::with_capacity(4096),
+        state,
+    };
+    status.set_tables(&engine.state.tables);
+    status.set(Phase::Running, None);
+    let result = engine.work(shutdown).await;
+    if result.is_err() {
+        engine.sink.abort().await;
+    }
+    result
+}
+
+/// The tables to follow, after checking that the publication really sends them.
+async fn publication(pg: &Client, cfg: &Pipeline) -> Result<Vec<Published>> {
+    let all = match pg::published(pg, &cfg.publication).await? {
+        Some(tables) => tables,
+        None if cfg.tables.is_empty() => {
+            needs_person!(
+                "publication {} does not exist; create it, or list `tables` and walferry will",
+                cfg.publication
+            )
+        }
+        None => {
+            pg::create_publication(pg, &cfg.publication, &cfg.tables).await?;
+            tracing::info!(pipeline = cfg.name, publication = cfg.publication, "created the publication");
+            pg::published(pg, &cfg.publication).await?.unwrap_or_default()
+        }
+    };
+    let names: HashSet<_> = all.iter().map(Published::full_name).collect();
+    let missing: Vec<_> = cfg.tables.iter().filter(|t| !names.contains(*t)).cloned().collect();
+    if !missing.is_empty() {
+        needs_person!(
+            "publication {p} does not send {}; run: ALTER PUBLICATION {p} ADD TABLE {}",
+            missing.join(", "),
+            missing.join(", "),
+            p = cfg.publication
+        );
+    }
+    let wanted: Vec<_> =
+        all.into_iter().filter(|t| cfg.tables.is_empty() || cfg.tables.contains(&t.full_name())).collect();
+    for t in &wanted {
+        if t.replica_identity == "n" || (t.replica_identity == "d" && !t.has_primary_key) {
+            tracing::warn!(
+                pipeline = cfg.name,
+                table = t.full_name(),
+                "no primary key: Postgres refuses updates and deletes on it"
+            );
+        }
+        if cfg.backfill == Backfill::Initial && !t.has_primary_key {
+            needs_person!(
+                "{} has no primary key, which a backfill needs; add one, or set backfill = \"never\"",
+                t.full_name()
+            );
+        }
+    }
+    Ok(wanted)
+}
+
+/// Decides where to start, and refuses to start when changes would be missing.
+async fn resume(
+    pg: &Client,
+    cfg: &Pipeline,
+    server: &pg::Server,
+    saved: Option<State>,
+    tables: &[Published],
+) -> Result<State> {
+    let slot = pg::slot(pg, &cfg.slot).await?;
+    let mut state = match (saved, slot) {
+        (Some(state), slot) => {
+            let again = "changes are missing, so the tables must be copied again: drop the slot and run `walferry reset`";
+            if state.system_id != server.system_id {
+                needs_person!(
+                    "this is another Postgres server (id {}, was {}); {again}",
+                    server.system_id,
+                    state.system_id
+                );
+            }
+            if state.slot != cfg.slot {
+                needs_person!("the slot changed from {} to {}; {again}", state.slot, cfg.slot);
+            }
+            let Some(slot) = slot else { needs_person!("slot {} is gone; {again}", cfg.slot) };
+            if slot.lost.is_some() {
+                needs_person!("Postgres dropped log files that slot {} still needed; {again}", cfg.slot);
+            }
+            if slot.confirmed > state.lsn {
+                needs_person!(
+                    "slot {} was moved to {} by something else, but Kafka has only up to {}; {again}",
+                    cfg.slot,
+                    slot.confirmed,
+                    state.lsn
+                );
+            }
+            if state.lsn > server.wal_end {
+                needs_person!(
+                    "Kafka has changes up to {}, but this server ends at {}: it lost its newest changes, probably in a failover; {again}",
+                    state.lsn,
+                    server.wal_end
+                );
+            }
+            state
+        }
+        (None, slot) => {
+            let lsn = match slot {
+                Some(slot) if slot.lost.is_some() => {
+                    needs_person!("Postgres dropped log files that slot {} needed; drop the slot", cfg.slot)
+                }
+                Some(slot) => slot.confirmed,
+                None => {
+                    let lsn = pg::create_slot(pg, &cfg.slot).await?;
+                    tracing::info!(pipeline = cfg.name, slot = cfg.slot, position = %lsn, "created the slot");
+                    lsn
+                }
+            };
+            State {
+                version: State::VERSION,
+                system_id: server.system_id.clone(),
+                slot: cfg.slot.clone(),
+                lsn,
+                tables: [].into(),
+            }
+        }
+    };
+    state.tables.retain(|name, _| tables.iter().any(|t| t.full_name() == *name));
+    if cfg.backfill == Backfill::Initial {
+        for t in tables {
+            state.tables.entry(t.full_name()).or_insert(Copy::START);
+        }
+    }
+    Ok(state)
+}
+
+impl Engine<'_> {
+    async fn work(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let interval = Duration::from_millis(self.cfg.commit_interval_ms);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            // Take what is already here without waiting. `None` means the stream is quiet right now.
+            let mut next = tokio::task::unconstrained(self.stream.recv()).now_or_never();
+            if next.is_none() {
+                if self.tx.is_none() {
+                    if self.records > 0 && self.last_commit.elapsed() >= interval {
+                        self.commit().await?;
+                        continue;
+                    }
+                    if self.copy_ready() {
+                        self.copy_step().await?;
+                        continue;
+                    }
+                }
+                let quiet = self.tx.is_none();
+                let commit_at = self.last_commit + interval;
+                next = tokio::select! {
+                    biased;
+                    () = stopped(&mut shutdown) => return self.stop().await,
+                    event = self.stream.recv() => Some(event),
+                    () = tokio::time::sleep_until(commit_at.into()), if quiet && self.records > 0 => None,
+                    () = tokio::time::sleep_until(self.copy_not_before.into()), if quiet && self.has_copy_work() => None,
+                    _ = tick.tick() => { self.housekeeping().await?; None }
+                };
+            }
+            let Some(event) = next else { continue };
+            let event = event
+                .context("the change stream failed")?
+                .ok_or_else(|| anyhow!("Postgres ended the change stream"))?;
+            let whole = self.handle(event).await?;
+
+            if self.records > 0 {
+                let age = self.batch_started.elapsed();
+                if whole && self.tx.is_none() && (age >= BATCH_TIME || self.records >= BATCH_RECORDS) {
+                    self.commit().await?;
+                    if *shutdown.borrow() {
+                        return self.stop().await;
+                    }
+                    self.housekeeping().await?;
+                    if self.copy_ready() {
+                        self.copy_step().await?;
+                    }
+                } else if self.tx.is_some() && age >= SPLIT_AFTER {
+                    tracing::warn!(
+                        pipeline = self.cfg.name,
+                        "a very long transaction is committed to Kafka in parts; a crash now can repeat it"
+                    );
+                    self.status.split_transactions.fetch_add(1, Relaxed);
+                    // The position stays before this transaction, so nothing of it can be lost.
+                    self.sink.commit(None).await?;
+                    self.records = 0;
+                }
+            }
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        if self.tx.is_none() {
+            self.commit().await?;
+        } else {
+            self.sink.abort().await;
+        }
+        self.stream.stop();
+        tracing::info!(pipeline = self.cfg.name, position = %self.state.lsn, "stopped");
+        Ok(())
+    }
+
+    /// Commits rows and position to Kafka, then tells Postgres.
+    async fn commit(&mut self) -> Result<()> {
+        self.state.lsn = self.position.max(self.state.lsn);
+        self.sink.commit(Some(&self.state.write()?)).await?;
+        self.stream.update_applied_lsn(pgwire_replication::Lsn::from_u64(self.state.lsn.0));
+        if self.records > 0 && self.commit_us > 0 {
+            self.status.delay_us.store(u64::try_from(now_us() - self.commit_us).unwrap_or(0), Relaxed);
+        }
+        self.status.commits.fetch_add(1, Relaxed);
+        self.records = 0;
+        self.last_commit = Instant::now();
+        self.last_save = self.last_commit;
+        Ok(())
+    }
+
+    async fn housekeeping(&mut self) -> Result<()> {
+        // Our lock lives on this connection. Without it another walferry may take over.
+        ensure!(!self.pg.is_closed(), "lost the control connection to Postgres");
+        let end = self.stream.metrics().last_wal_end().as_u64();
+        self.status.lag_bytes.store(end.saturating_sub(self.state.lsn.0), Relaxed);
+        if self.tx.is_none()
+            && self.records == 0
+            && self.position > self.state.lsn
+            && self.last_save.elapsed() >= IDLE_SAVE
+        {
+            self.commit().await?;
+        }
+        if self.unseen.len() > 50_000 {
+            let snapshot = self.snapshot().await?;
+            self.unseen.retain(|xid| !snapshot.sees(*xid));
+        }
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<Snapshot> {
+        let row = self.pg.query_one("select pg_current_snapshot()::text", &[]).await?;
+        Snapshot::parse(row.get(0)).ok_or_else(|| anyhow!("cannot read the snapshot"))
+    }
+
+    /// Returns true if a transaction ended.
+    async fn handle(&mut self, event: ReplicationEvent) -> Result<bool> {
+        match event {
+            ReplicationEvent::Begin { xid, commit_time_micros, .. } => {
+                ensure!(self.tx.is_none(), "a transaction started inside another");
+                self.tx = Some(Tx { xid, commit_us: commit_time_micros + PG_EPOCH_US });
+            }
+            ReplicationEvent::XLogData { wal_start, data, .. } => {
+                self.change(Lsn(wal_start.as_u64()), &data).await?
+            }
+            ReplicationEvent::Commit { lsn, end_lsn, .. } => {
+                let tx = self.tx.take().ok_or_else(|| anyhow!("a commit without a transaction"))?;
+                self.position = Lsn(end_lsn.as_u64());
+                self.previous_commit = Lsn(lsn.as_u64());
+                self.commit_us = tx.commit_us;
+                self.unseen.push(tx.xid);
+                return Ok(true);
+            }
+            // Between transactions, everything before this position was already given to us.
+            ReplicationEvent::KeepAlive { wal_end, .. } if self.tx.is_none() => {
+                self.position = self.position.max(Lsn(wal_end.as_u64()));
+            }
+            ReplicationEvent::KeepAlive { .. } | ReplicationEvent::Message { .. } => {}
+            ReplicationEvent::StoppedAt { .. } => bail!("the change stream stopped"),
+        }
+        Ok(false)
+    }
+
+    async fn change(&mut self, lsn: Lsn, data: &[u8]) -> Result<()> {
+        let message = pgoutput::decode(data).context("reading the change stream")?;
+        let relation = match message {
+            Message::Relation(relation) => {
+                let table = self.relation(&relation).await?;
+                self.tables.insert(relation.oid, table);
+                return Ok(());
+            }
+            Message::Truncate { relations } => {
+                for table in relations.iter().filter_map(|r| self.tables.get(r)?.as_ref()) {
+                    tracing::warn!(
+                        pipeline = self.cfg.name,
+                        table = table.name,
+                        "TRUNCATE is not passed on; readers keep the old rows"
+                    );
+                    self.status.truncates_ignored.fetch_add(1, Relaxed);
+                }
+                return Ok(());
+            }
+            Message::Ignored => return Ok(()),
+            Message::Insert { relation, .. }
+            | Message::Update { relation, .. }
+            | Message::Delete { relation, .. } => relation,
+        };
+        let Some(table) = self
+            .tables
+            .get(&relation)
+            .ok_or_else(|| anyhow!("a change for table {relation}, which was not described"))?
+        else {
+            return Ok(());
+        };
+        let table = Arc::clone(table);
+        let tx = self.tx.as_ref().ok_or_else(|| anyhow!("a change outside a transaction"))?;
+        let origin = Origin {
+            lsn,
+            previous_commit: self.previous_commit,
+            xid: Some(tx.xid),
+            commit_us: tx.commit_us,
+            now_us: now_us(),
+        };
+        let read = |tuple: pgoutput::Tuple<'_>| -> Result<()> {
+            ensure!(
+                tuple.len() == table.columns.len(),
+                "{} has {} columns but a row has {}",
+                table.name,
+                table.columns.len(),
+                tuple.len()
+            );
+            Ok(())
+        };
+        match message {
+            Message::Insert { new, .. } => {
+                read(new)?;
+                let new: Row<'_> = new.cells().collect();
+                self.emit(&table, Op::Create, None, Some(&new), &origin).await?;
+            }
+            Message::Update { old, new, .. } => {
+                read(new)?;
+                let mut new: Row<'_> = new.cells().collect();
+                let old: Option<(Row<'_>, bool)> = match old {
+                    Some(Old::Key(t)) => Some((t.cells().collect(), false)),
+                    Some(Old::Full(t)) => Some((t.cells().collect(), true)),
+                    None => None,
+                };
+                if let Some((old, true)) = &old {
+                    event::fill_unchanged(&mut new, old);
+                }
+                match &old {
+                    // A changed key is a delete of the old row and a create of the new one.
+                    Some((old, _)) if table.has_key() && table.key_cells(old).ne(table.key_cells(&new)) => {
+                        self.emit(&table, Op::Delete, Some(old), None, &origin).await?;
+                        self.emit(&table, Op::Create, None, Some(&new), &origin).await?;
+                    }
+                    Some((old, true)) => {
+                        self.emit(&table, Op::Update, Some(old), Some(&new), &origin).await?
+                    }
+                    _ => self.emit(&table, Op::Update, None, Some(&new), &origin).await?,
+                }
+            }
+            Message::Delete { old: Old::Key(old) | Old::Full(old), .. } => {
+                read(old)?;
+                let old: Row<'_> = old.cells().collect();
+                self.emit(&table, Op::Delete, Some(&old), None, &origin).await?;
+            }
+            _ => {}
+        }
+        self.status.changes.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    async fn emit(
+        &mut self,
+        table: &Table,
+        op: Op,
+        before: Option<&[Cell<'_>]>,
+        after: Option<&[Cell<'_>]>,
+        origin: &Origin,
+    ) -> Result<()> {
+        let row = after.or(before).unwrap_or_default();
+        let has_key = event::key(&mut self.key, table, row)?;
+        event::message(&mut self.value, self.cfg.format, table, op, before, after, origin)?;
+        let key = has_key.then_some(self.key.as_slice());
+        if self.records == 0 {
+            self.batch_started = Instant::now();
+        }
+        self.records += 1;
+        self.sink.send(&table.topic, key, Some(&self.value)).await?;
+        if op == Op::Delete && has_key && self.cfg.tombstones && self.cfg.format == Format::Debezium {
+            self.sink.send(&table.topic, key, None).await?;
+        }
+        self.status.bytes.fetch_add((self.key.len() + self.value.len()) as u64, Relaxed);
+        Ok(())
+    }
+
+    /// Prepares a table when Postgres describes it: at its first change, and again after it was altered.
+    async fn relation(&mut self, r: &Relation) -> Result<Option<Arc<Table>>> {
+        let full_name = format!("{}.{}", r.schema, r.name);
+        if !self.cfg.tables.is_empty() && !self.cfg.tables.contains(&full_name) {
+            return Ok(None);
+        }
+        pg::load_types(&self.pg, &mut self.catalog, r.columns.iter().map(|c| c.type_oid)).await?;
+        // With a full replica identity every column is marked, so the real key must be asked for.
+        let primary: Option<HashSet<String>> = if matches!(r.replica_identity, b'f' | b'n') {
+            let columns = pg::columns(&self.pg, r.oid).await?;
+            Some(columns.into_iter().filter(|c| c.key_position.is_some()).map(|c| c.name).collect())
+        } else {
+            None
+        };
+        let columns = r.columns.iter().map(|c| {
+            let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
+            Column::new(&c.name, kind, primary.as_ref().map_or(c.identity, |p| p.contains(&c.name)))
+        });
+        let table = Table::new(
+            &r.schema,
+            &r.name,
+            &self.cfg.topic_prefix,
+            &self.cfg.postgres.database,
+            columns.collect(),
+        );
+        self.sink.ensure_topic(&table.topic).await?;
+        Ok(Some(Arc::new(table)))
+    }
+
+    fn has_copy_work(&self) -> bool {
+        self.copying.is_some() || !self.to_copy.is_empty()
+    }
+
+    fn copy_ready(&self) -> bool {
+        self.has_copy_work() && Instant::now() >= self.copy_not_before
+    }
+
+    /// One small piece of copying. Runs only between transactions of the stream.
+    async fn copy_step(&mut self) -> Result<()> {
+        let Some(mut copying) = self.copying.take() else {
+            let Some(name) = self.to_copy.pop_front() else { return Ok(()) };
+            let all = pg::published(&self.pg, &self.cfg.publication).await?.unwrap_or_default();
+            let Some(table) = all.into_iter().find(|t| t.full_name() == name) else {
+                bail!("{name} left the publication while it was waiting to be copied");
+            };
+            // A transaction that wrote to the table before it was published is not in the stream, and
+            // a snapshot does not show it before it ends. So wait for all such transactions first.
+            let writers = pg::writers(&self.pg, table.oid).await?;
+            tracing::info!(pipeline = self.cfg.name, table = name, waiting_for = writers.len(), "copying");
+            self.copying = Some(Copying { table, writers, rows_per_chunk: 1000 });
+            return Ok(());
+        };
+        if !copying.writers.is_empty() {
+            let now = pg::writers(&self.pg, copying.table.oid).await?;
+            copying.writers.retain(|w| now.contains(w));
+        }
+        if !copying.writers.is_empty() {
+            self.copy_not_before = Instant::now() + Duration::from_millis(200);
+            self.copying = Some(copying);
+            return Ok(());
+        }
+        let done = self.copy_chunk(&mut copying).await?;
+        if !done {
+            self.copying = Some(copying);
+        }
+        self.status.set_tables(&self.state.tables);
+        Ok(())
+    }
+
+    async fn copy_chunk(&mut self, copying: &mut Copying) -> Result<bool> {
+        let table = &copying.table;
+        let name = table.full_name();
+        let Some(Copy::Copying { after, rows: rows_before }) = self.state.tables.get(&name).cloned() else {
+            return Ok(true);
+        };
+
+        // The lock comes first, so the columns we read next stay as they are until the chunk is done.
+        let begin = format!(
+            "begin isolation level repeatable read read only; set local lock_timeout = '3s'; lock table {} in access share mode",
+            table.sql_name()
+        );
+        if let Err(e) = self.pg.batch_execute(&begin).await {
+            self.pg.batch_execute("rollback").await?;
+            if e.code() != Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                return Err(e).with_context(|| format!("copying {name}"));
+            }
+            tracing::info!(pipeline = self.cfg.name, table = name, "the table is locked; the copy waits");
+            self.copy_not_before = Instant::now() + Duration::from_secs(2);
+            return Ok(false);
+        }
+        let snapshot = self.snapshot().await?;
+        self.unseen.retain(|xid| !snapshot.sees(*xid));
+        if !self.unseen.is_empty() {
+            // Postgres writes a commit to the log a moment before others can see it. A chunk read now
+            // could hold rows that are older than what we already sent.
+            self.pg.batch_execute("rollback").await?;
+            self.copy_not_before = Instant::now() + Duration::from_millis(2);
+            return Ok(false);
+        }
+
+        let mut columns = pg::columns(&self.pg, table.oid).await?;
+        columns.retain(|c| table.columns.contains(&c.name));
+        pg::load_types(&self.pg, &mut self.catalog, columns.iter().map(|c| c.type_oid)).await?;
+        let mut key: Vec<_> =
+            columns.iter().enumerate().filter_map(|(i, c)| Some((c.key_position?, i, c))).collect();
+        key.sort_by_key(|(position, ..)| *position);
+        ensure!(!key.is_empty(), "{name} has no primary key any more");
+        let key_list = key.iter().map(|(_, _, c)| pg::ident(&c.name)).collect::<Vec<_>>().join(", ");
+        let mut conditions = Vec::new();
+        if let Some(filter) = &table.filter {
+            conditions.push(format!("({filter})"));
+        }
+        if let Some(after) = &after {
+            ensure!(
+                after.len() == key.len(),
+                "the primary key of {name} changed during its copy; run the copy again"
+            );
+            let values: Vec<_> = after
+                .iter()
+                .zip(&key)
+                .map(|(v, (_, _, c))| format!("{}::{}", pg::literal(v), c.type_name))
+                .collect();
+            conditions.push(format!("({key_list}) > ({})", values.join(", ")));
+        }
+        let limit = copying.rows_per_chunk;
+        let sql = format!(
+            "select {} from {}{}{} order by {key_list} limit {limit}",
+            columns.iter().map(|c| pg::ident(&c.name)).collect::<Vec<_>>().join(", "),
+            table.sql_name(),
+            if conditions.is_empty() { "" } else { " where " },
+            conditions.join(" and "),
+        );
+        let key_places: Vec<usize> = key.iter().map(|(_, i, _)| *i).collect();
+        let plan = Table::new(
+            &table.schema,
+            &table.name,
+            &self.cfg.topic_prefix,
+            &self.cfg.postgres.database,
+            columns
+                .iter()
+                .map(|c| {
+                    let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
+                    Column::new(&c.name, kind, c.key_position.is_some())
+                })
+                .collect(),
+        );
+        self.sink.ensure_topic(&plan.topic).await?;
+
+        let now = now_us();
+        let origin = Origin {
+            lsn: self.position,
+            previous_commit: self.previous_commit,
+            xid: None,
+            commit_us: now,
+            now_us: now,
+        };
+        let (mut rows, mut bytes, mut last) = (0usize, 0usize, None);
+        let stream = self.pg.simple_query_raw(&sql).await.with_context(|| format!("copying {name}"))?;
+        let mut stream = std::pin::pin!(stream);
+        while let Some(message) = stream.try_next().await.with_context(|| format!("copying {name}"))? {
+            let SimpleQueryMessage::Row(row) = message else { continue };
+            let cells: Row<'_> =
+                (0..row.len()).map(|i| row.get(i).map_or(Cell::Null, |t| Cell::Text(t.as_bytes()))).collect();
+            self.emit(&plan, Op::Read, None, Some(&cells), &origin).await?;
+            rows += 1;
+            bytes += self.value.len();
+            if rows == limit {
+                last = Some(
+                    key_places.iter().map(|i| row.get(*i).unwrap_or_default().to_owned()).collect::<Vec<_>>(),
+                );
+            }
+        }
+        self.pg.batch_execute("commit").await?;
+
+        let total = rows_before + rows as u64;
+        let done = last.is_none();
+        self.status.copied_rows.fetch_add(rows as u64, Relaxed);
+        self.state.tables.insert(
+            name.clone(),
+            if done { Copy::Done { rows: total } } else { Copy::Copying { after: last, rows: total } },
+        );
+        self.commit().await?;
+        if done {
+            tracing::info!(pipeline = self.cfg.name, table = name, rows = total, "copied");
+        } else if let Some(width) = bytes.checked_div(rows) {
+            copying.rows_per_chunk = (CHUNK_BYTES / width.max(1)).clamp(50, CHUNK_ROWS).min(limit * 4);
+        }
+        Ok(done)
+    }
+}

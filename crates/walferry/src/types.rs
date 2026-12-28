@@ -282,8 +282,10 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
             if *kind == Kind::IntervalUs {
                 // A month is 30.4375 days, which is a whole number of microseconds.
                 const MONTH_US: i64 = 2_629_800_000_000;
-                let total = i.months.checked_mul(MONTH_US).and_then(|m| m.checked_add(i.days.checked_mul(DAY_US)?));
-                let total = total.and_then(|t| t.checked_add(i.us)).ok_or_else(|| unreadable("an interval", text))?;
+                let total =
+                    i.months.checked_mul(MONTH_US).and_then(|m| m.checked_add(i.days.checked_mul(DAY_US)?));
+                let total =
+                    total.and_then(|t| t.checked_add(i.us)).ok_or_else(|| unreadable("an interval", text))?;
                 json::int(out, total);
             } else {
                 interval_text(out, i);
@@ -349,7 +351,14 @@ fn interval_text(out: &mut Vec<u8>, i: time::Interval) {
     let (h, m, s) = (i.us / 3_600_000_000, i.us / 60_000_000 % 60, i.us % 60_000_000);
     let sign = if s < 0 { "-" } else { "" };
     // Writing to memory cannot fail.
-    let _ = write!(out, "\"P{}Y{}M{}DT{h}H{m}M{sign}{}", i.months / 12, i.months % 12, i.days, s.abs() / 1_000_000);
+    let _ = write!(
+        out,
+        "\"P{}Y{}M{}DT{h}H{m}M{sign}{}",
+        i.months / 12,
+        i.months % 12,
+        i.days,
+        s.abs() / 1_000_000
+    );
     if s % 1_000_000 != 0 {
         out.push(b'.');
         padded(out, s.abs() % 1_000_000, 6);
@@ -452,9 +461,7 @@ fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Resul
     let bad = || unreadable("an array", text);
     // Bounds other than 1 are printed in front, such as `[0:1]={5,6}`.
     let mut rest = match text.first() {
-        Some(b'[') => {
-            text.get(memchr::memchr(b'=', text).ok_or_else(bad)? + 1..).unwrap_or_default()
-        }
+        Some(b'[') => text.get(memchr::memchr(b'=', text).ok_or_else(bad)? + 1..).unwrap_or_default(),
         _ => text,
     };
     let mut depth = 0usize;
@@ -506,7 +513,11 @@ fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Resul
                     return Err(bad()); // Postgres always quotes an empty text
                 }
                 let (value, tail) = rest.split_at(end);
-                if value == b"NULL" { out.extend_from_slice(b"null") } else { write(out, element, value)? }
+                if value == b"NULL" {
+                    out.extend_from_slice(b"null")
+                } else {
+                    write(out, element, value)?
+                }
                 rest = tail;
                 need_value = false;
             }
@@ -526,7 +537,8 @@ mod tests {
         match write(&mut out, kind, text.as_bytes()) {
             Ok(()) => {
                 let out = String::from_utf8(out).unwrap();
-                serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|e| panic!("{text} gave {out}: {e}"));
+                serde_json::from_str::<serde_json::Value>(&out)
+                    .unwrap_or_else(|e| panic!("{text} gave {out}: {e}"));
                 out
             }
             Err(_) => "error".into(),
@@ -569,7 +581,11 @@ mod tests {
             (Kind::Array(Box::new(Kind::Int), b','), "{1,NULL,3}", "[1,null,3]"),
             (Kind::Array(Box::new(Kind::Int), b','), "{{1,2},{3,4}}", "[[1,2],[3,4]]"),
             (Kind::Array(Box::new(Kind::Int), b','), "[0:1]={5,6}", "[5,6]"),
-            (Kind::Array(text(), b','), r#"{"a,b","c\"d\\e",NULL,"NULL",f}"#, r#"["a,b","c\"d\\e",null,"NULL","f"]"#),
+            (
+                Kind::Array(text(), b','),
+                r#"{"a,b","c\"d\\e",NULL,"NULL",f}"#,
+                r#"["a,b","c\"d\\e",null,"NULL","f"]"#,
+            ),
             (Kind::Array(text(), b','), r#"{"[x]=y"}"#, r#"["[x]=y"]"#),
             (Kind::Array(text(), b','), "{a", "error"),
             (Kind::Array(text(), b','), "{a,}", "error"),
@@ -590,8 +606,17 @@ mod tests {
             (bytes.iter().fold(start, |n, b| n << 8 | i128::from(*b)), bytes.len())
         };
         let fixed = Kind::DecimalPrecise(Some(2));
-        for (text, want) in [("0.00", (0, 1)), ("1.27", (127, 1)), ("1.28", (128, 2)), ("-1.28", (-128, 1)), ("-1.29", (-129, 2)),
-                             ("2.55", (255, 2)), ("-2.56", (-256, 2)), ("7", (700, 2)), ("99999999999999999999.99", (9_999_999_999_999_999_999_999, 10))] {
+        for (text, want) in [
+            ("0.00", (0, 1)),
+            ("1.27", (127, 1)),
+            ("1.28", (128, 2)),
+            ("-1.28", (-128, 1)),
+            ("-1.29", (-129, 2)),
+            ("2.55", (255, 2)),
+            ("-2.56", (-256, 2)),
+            ("7", (700, 2)),
+            ("99999999999999999999.99", (9_999_999_999_999_999_999_999, 10)),
+        ] {
             assert_eq!(read(written(&fixed, text)), want, "{text}");
         }
         assert_eq!(written(&Kind::DecimalPrecise(None), "1.5"), r#"{"scale":1,"value":"Dw=="}"#);
@@ -600,7 +625,12 @@ mod tests {
 
     #[test]
     fn resolves_domains_arrays_and_unknown_types() {
-        let t = |name: &str, schema: &str, base, element| PgType { name: name.into(), schema: schema.into(), base, element };
+        let t = |name: &str, schema: &str, base, element| PgType {
+            name: name.into(),
+            schema: schema.into(),
+            base,
+            element,
+        };
         let catalog = Catalog::from([
             (20, t("int8", "pg_catalog", None, None)),
             (1700, t("numeric", "pg_catalog", None, None)),
@@ -614,7 +644,11 @@ mod tests {
         assert_eq!(resolve(20, -1, &catalog, precise), Kind::Int);
         assert_eq!(resolve(1016, -1, &catalog, precise), Kind::Array(Box::new(Kind::Int), b','));
         assert_eq!(resolve(9002, -1, &catalog, precise), Kind::DecimalPrecise(Some(2)));
-        assert_eq!(resolve(9003, -1, &catalog, precise), Kind::Text, "a user type that borrows a built-in name");
+        assert_eq!(
+            resolve(9003, -1, &catalog, precise),
+            Kind::Text,
+            "a user type that borrows a built-in name"
+        );
         assert_eq!(resolve(9004, -1, &catalog, precise), Kind::Text);
         assert_eq!(resolve(4242, -1, &catalog, precise), Kind::Text);
     }

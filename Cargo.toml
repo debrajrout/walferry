@@ -23,7 +23,7 @@ indexing_slicing = "deny"
 panic = "deny"
 large_futures = "warn"
 redundant_clone = "warn"
-semicolon_if_nothing_returned = "warn"
+
 uninlined_format_args = "warn"
 
 [profile.release]

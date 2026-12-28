@@ -13,7 +13,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: IN://:9092,OUT://:29092,CTL://:9093
-      KAFKA_ADVERTISED_LISTENERS: IN://kafka:9092,OUT://127.0.0.1:29092
+      KAFKA_ADVERTISED_LISTENERS: IN://kafka:9092,OUT://127.0.0.1:${KAFKA_PORT:-29092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: IN:PLAINTEXT,OUT:PLAINTEXT,CTL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: IN
       KAFKA_CONTROLLER_LISTENER_NAMES: CTL
@@ -22,9 +22,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-    ports: ["127.0.0.1:29092:29092"]
+    ports: ["127.0.0.1:${KAFKA_PORT:-29092}:29092"]
     healthcheck: { test: ["CMD", "nc", "-z", "localhost", "9092"], interval: 1s, retries: 60 }
-  tool:
+  debezium:
     image: walferry-check-debezium:${DEBEZIUM_VERSION:-3.8.0.Final}
     build:
       context: ../baseline/connect
@@ -32,4 +32,10 @@ services:
     # Save progress often, so a crash lands between two saves inside one transaction.
     entrypoint: ["sh", "-c", "sed 's/^offset.flush.interval.ms=.*/offset.flush.interval.ms=100/' /etc/connect.properties > /tmp/c.properties && exec /opt/kafka/bin/connect-distributed.sh /tmp/c.properties"]
     environment: { KAFKA_HEAP_OPTS: "-Xms1g -Xmx1g" }
-    ports: ["127.0.0.1:28083:8083"]
+    ports: ["127.0.0.1:${TOOL_PORT:-28083}:8083"]
+  walferry:
+    image: walferry:dev
+    build: { context: ../.. }
+    cpus: ${WALFERRY_CPUS:-2}
+    volumes: ["./walferry.toml:/etc/walferry.toml:ro"]
+    ports: ["127.0.0.1:${TOOL_PORT:-28083}:8083"]

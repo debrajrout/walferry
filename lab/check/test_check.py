@@ -1,6 +1,6 @@
 """The checker must catch each kind of damage. Run: python -m unittest discover lab/check"""
 import random, unittest
-from compare import compare
+from compare import compare, compare_tables, final_state
 from history import UNCHANGED, Change, parse
 from values import from_debezium, from_postgres
 
@@ -74,6 +74,53 @@ class Compare(unittest.TestCase):
             self.assertEqual(self.bad(truth, truth), {})
             i = rnd.randrange(len(truth))
             self.assertTrue(self.bad(truth[:i] + truth[i + 1:], truth))
+
+
+class Copied(unittest.TestCase):
+    """A tool that starts late and copies the existing rows."""
+    H = [c("c", 1, v=1, big="B"), c("u", 1, v=2, big=UNCHANGED), c("u", 1, v=3, big=UNCHANGED), c("u", 1, v=4, big="C")]
+
+    def bad(self, got, truth=None, once=True):
+        return compare(truth or self.H, got, copied=True, once=once)["bad"]
+
+    def r(self, v, big="B"):
+        return c("r", 1, v=v, big=big)
+
+    def test_good(self):
+        self.assertEqual(self.bad([self.r(4, "C")]), {})
+        self.assertEqual(self.bad([self.r(2)] + self.H[2:]), {})
+        self.assertEqual(self.bad(self.H[1:]), {}, "changes from the middle of the history")
+        self.assertEqual(self.bad([self.r(3)] + self.H[1:]), {}, "the copy was ahead of the stream")
+        self.assertEqual(self.bad(self.H[:2] + [self.r(3)] + self.H[2:]), {})
+
+    def test_bad(self):
+        self.assertTrue(self.bad(self.H + [self.r(3)]), "an old copy after a newer change")
+        self.assertTrue(self.bad(self.H[:3] + [self.r(2)] + self.H[3:]), "older than what was sent")
+        self.assertTrue(self.bad([self.r(2), self.H[3]]), "a change is missing after the copy")
+        self.assertTrue(self.bad([self.r(3)]), "ends too early")
+        self.assertTrue(self.bad([self.r(9)]), "never existed")
+        self.assertTrue(self.bad([self.r(3, "C")] + self.H[3:]), "values of two different moments")
+        self.assertTrue(self.bad([]), "never copied")
+
+    def test_restart_may_copy_again(self):
+        again = [self.r(3), self.H[3], self.r(2), *self.H[2:]]
+        self.assertEqual(self.bad(again, once=False), {})
+        self.assertTrue(self.bad(again, once=True))
+
+    def test_deleted_before_the_start(self):
+        gone = [c("c", 1, v=1, big="B"), c("d", 1)]
+        self.assertEqual(self.bad([], gone), {})
+        self.assertTrue(self.bad([c("r", 1, v=1, big="B")], gone), "a deleted row came back")
+
+    def test_tables(self):
+        real = {(1,): {"id": 1, "v": 4, "big": "C"}}
+        zero = {"missing": 0, "extra": 0, "different": 0, "unknown_values": 0}
+        self.assertEqual(compare_tables(real, final_state(self.H)), zero)
+        self.assertEqual(compare_tables(real, final_state(self.H[:3])), zero | {"different": 1})
+        self.assertEqual(compare_tables(real, {}), zero | {"missing": 1})
+        self.assertEqual(compare_tables({}, final_state(self.H)), zero | {"extra": 1})
+        lost = final_state([c("c", 1, v=4, big=UNCHANGED)])
+        self.assertEqual(compare_tables(real, lost), zero | {"unknown_values": 1})
 
 
 class Parse(unittest.TestCase):
