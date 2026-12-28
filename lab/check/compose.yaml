@@ -4,7 +4,7 @@ services:
   postgres:
     image: postgres:17
     environment: { POSTGRES_PASSWORD: lab }
-    command: postgres -c wal_level=logical -c max_replication_slots=16 -c max_wal_senders=16 -c max_wal_size=4GB
+    command: postgres -c wal_level=logical -c max_replication_slots=40 -c max_wal_senders=40 -c max_wal_size=4GB
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 60 }
   kafka:
     image: apache/kafka:4.1.1
@@ -33,9 +33,16 @@ services:
     entrypoint: ["sh", "-c", "sed 's/^offset.flush.interval.ms=.*/offset.flush.interval.ms=100/' /etc/connect.properties > /tmp/c.properties && exec /opt/kafka/bin/connect-distributed.sh /tmp/c.properties"]
     environment: { KAFKA_HEAP_OPTS: "-Xms1g -Xmx1g" }
     ports: ["127.0.0.1:${TOOL_PORT:-28083}:8083"]
+  registry:
+    image: confluentinc/cp-schema-registry:8.3.0
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    ports: ["127.0.0.1:${REGISTRY_PORT:-28181}:8081"]
   walferry:
     image: ${WALFERRY_IMAGE:-walferry:dev}
     build: { context: ../.. }
     cpus: ${WALFERRY_CPUS:-2}
-    volumes: ["./walferry.toml:/etc/walferry.toml:ro"]
+    volumes: ["./${WALFERRY_CONFIG:-walferry.toml}:/etc/walferry.toml:ro"]
     ports: ["127.0.0.1:${TOOL_PORT:-28083}:8083"]

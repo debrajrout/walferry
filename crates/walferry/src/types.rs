@@ -1,4 +1,5 @@
-//! Turns Postgres text values into the JSON that Debezium's Postgres connector writes.
+//! Reads the text values of Postgres, and writes them as the JSON of Debezium's Postgres connector.
+//! `avro.rs` uses the same readers, so the two formats cannot disagree about a value.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -14,6 +15,8 @@ use crate::time::{self, DAY_US, Endless};
 pub enum ValueError {
     #[error("not valid UTF-8")]
     Utf8,
+    #[error("a column of the key has no value that this format can hold")]
+    NullKey,
     #[error("cannot read {value:?} as {wanted}")]
     Unreadable { wanted: &'static str, value: String },
 }
@@ -53,7 +56,9 @@ pub enum Times {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Binary {
+    /// Real bytes in Avro. JSON has no bytes, so there it is the same as `base64`.
     #[default]
+    Bytes,
     Base64,
     Hex,
 }
@@ -82,8 +87,12 @@ pub struct TypeOptions {
 pub enum Kind {
     Bool,
     Int,
+    /// 4 bytes
+    Real,
+    /// 8 bytes
     Float,
     Text,
+    Uuid,
     DecimalString,
     DecimalDouble,
     /// Fixed scale from the column, or `None` when each value has its own.
@@ -98,6 +107,8 @@ pub enum Kind {
     TimestampTz(u8),
     IntervalUs,
     IntervalText,
+    Bytes,
+    /// Bytes that are sent as text.
     Base64,
     Hex,
     Bit,
@@ -122,32 +133,54 @@ pub struct PgType {
     pub base: Option<(u32, i32)>,
     /// For an array, the type of its elements and the character between them.
     pub element: Option<(u32, u8)>,
+    /// The values of an enum, in their order.
+    pub labels: Vec<String>,
 }
 
 pub type Catalog = HashMap<u32, PgType>;
+
+/// The type behind any domains, and its modifier (length, precision or scale).
+#[must_use]
+pub fn find(oid: u32, modifier: i32, catalog: &Catalog) -> Option<(&PgType, i32)> {
+    let (mut oid, mut modifier) = (oid, modifier);
+    // Domains can sit on domains; the bound only guards against a damaged catalog.
+    for _ in 0..32 {
+        let t = catalog.get(&oid)?;
+        let Some((base, base_modifier)) = t.base else { return Some((t, modifier)) };
+        oid = base;
+        modifier = if base_modifier >= 0 { base_modifier } else { modifier };
+    }
+    None
+}
 
 /// Picks the [`Kind`] for a column. A type we do not know is written as the text Postgres prints:
 /// nothing is lost, and nothing is left out silently.
 #[must_use]
 pub fn resolve(oid: u32, modifier: i32, catalog: &Catalog, options: TypeOptions) -> Kind {
-    let (mut oid, mut modifier) = (oid, modifier);
-    // Domains can sit on domains; the bound only guards against a damaged catalog.
-    for _ in 0..32 {
-        let Some(t) = catalog.get(&oid) else { return Kind::Text };
-        if let Some((base, base_modifier)) = t.base {
-            oid = base;
-            modifier = if base_modifier >= 0 { base_modifier } else { modifier };
-            continue;
+    match find(oid, modifier, catalog) {
+        None => Kind::Text,
+        Some((PgType { element: Some((element, delimiter)), .. }, modifier)) => {
+            Kind::Array(Box::new(resolve(*element, modifier, catalog, options)), *delimiter)
         }
-        if let Some((element, delimiter)) = t.element {
-            return Kind::Array(Box::new(resolve(element, modifier, catalog, options)), delimiter);
+        Some((t, _)) if t.schema != "pg_catalog" => {
+            if t.name == "hstore" {
+                Kind::Hstore
+            } else {
+                Kind::Text
+            }
         }
-        if t.schema != "pg_catalog" {
-            return if t.name == "hstore" { Kind::Hstore } else { Kind::Text };
-        }
-        return builtin(&t.name, modifier, options);
+        Some((t, modifier)) => builtin(&t.name, modifier, options),
     }
-    Kind::Text
+}
+
+/// Precision and scale of `numeric(p,s)`.
+#[must_use]
+pub fn precision_and_scale(modifier: i32) -> Option<(i32, i32)> {
+    // After a 4-byte offset: the precision in the high bits, the scale as an 11-bit signed number in the low ones.
+    let bits = modifier.checked_sub(4).filter(|_| modifier >= 4)?;
+    let (precision, scale) = (bits >> 16 & 0xffff, ((bits & 0x7ff) ^ 0x400) - 0x400);
+    // numeric(3,-2) holds numbers like 12300. Postgres prints them whole, so they are sent whole.
+    Some(if scale < 0 { (precision - scale, 0) } else { (precision, scale) })
 }
 
 fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
@@ -156,14 +189,13 @@ fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
     match name {
         "bool" => Kind::Bool,
         "int2" | "int4" | "int8" | "oid" => Kind::Int,
-        "float4" | "float8" => Kind::Float,
+        "float4" => Kind::Real,
+        "float8" => Kind::Float,
+        "uuid" => Kind::Uuid,
         "numeric" => match options.decimals {
             Decimals::String => Kind::DecimalString,
             Decimals::Double => Kind::DecimalDouble,
-            // The scale is an 11-bit signed number in the low bits, after a 4-byte offset.
-            Decimals::Precise => {
-                Kind::DecimalPrecise((modifier >= 4).then(|| (((modifier - 4) & 0x7ff) ^ 0x400) - 0x400))
-            }
+            Decimals::Precise => Kind::DecimalPrecise(precision_and_scale(modifier).map(|(_, scale)| scale)),
         },
         "date" => Kind::Date,
         "time" => match options.times {
@@ -183,6 +215,7 @@ fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
             Intervals::String => Kind::IntervalText,
         },
         "bytea" => match options.binary {
+            Binary::Bytes => Kind::Bytes,
             Binary::Base64 => Kind::Base64,
             Binary::Hex => Kind::Hex,
         },
@@ -201,7 +234,7 @@ fn builtin(name: &str, modifier: i32, options: TypeOptions) -> Kind {
     }
 }
 
-fn utf8(text: &[u8]) -> Result<&str> {
+pub fn utf8(text: &[u8]) -> Result<&str> {
     std::str::from_utf8(text).map_err(|_| ValueError::Utf8)
 }
 
@@ -211,6 +244,11 @@ fn number(out: &mut Vec<u8>, text: &[u8]) -> Result<()> {
     match text {
         b"NaN" | b"Infinity" | b"-Infinity" => json::string(out, utf8(text)?),
         _ if is_json_number(text) => {
+            // `numeric` can be larger than any 8-byte number, and most readers of JSON refuse that.
+            if text.len() > 308 && utf8(text)?.parse::<f64>().is_ok_and(f64::is_infinite) {
+                json::string(out, if text.starts_with(b"-") { "-Infinity" } else { "Infinity" });
+                return Ok(());
+            }
             out.extend_from_slice(text);
             if !text.iter().any(|b| matches!(b, b'.' | b'e')) {
                 out.extend_from_slice(b".0");
@@ -254,72 +292,67 @@ const PAST_MS: i64 = -9_223_372_036_832_400_000;
 const FUTURE_DAY: i64 = 2_146_033_979;
 const PAST_DAY: i64 = -2_147_472_691;
 
-pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
-    match kind {
-        Kind::Text => json::string(out, utf8(text)?),
-        Kind::Int => {
-            let digits = text.strip_prefix(b"-").unwrap_or(text);
-            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-                return Err(unreadable("a whole number", text));
-            }
-            out.extend_from_slice(text);
-        }
-        Kind::Bool => out.extend_from_slice(match text {
-            b"t" => b"true",
-            b"f" => b"false",
-            _ => return Err(unreadable("a boolean", text)),
-        }),
-        Kind::Float | Kind::DecimalDouble => number(out, text)?,
-        Kind::DecimalString => json::string(
-            out,
-            match text {
-                b"NaN" => "NAN",
-                b"Infinity" => "POSITIVE_INFINITY",
-                b"-Infinity" => "NEGATIVE_INFINITY",
-                _ => utf8(text)?,
-            },
-        ),
-        Kind::Money(decimal) => {
-            let plain: SmallVec<[u8; 32]> =
-                text.iter().copied().filter(|b| !matches!(b, b'$' | b',')).collect();
-            write(out, decimal, &plain)?;
-        }
-        Kind::Hstore => hstore(out, text).ok_or_else(|| unreadable("an hstore", text))?,
-        Kind::Point | Kind::Box | Kind::Polygon | Kind::Circle => shape(out, kind, text)?,
-        Kind::DecimalPrecise(scale) => precise(out, *scale, text)?,
+/// Everything that is one whole number in the message: numbers, dates, times and durations.
+pub fn whole(kind: &Kind, text: &[u8]) -> Result<i64> {
+    let time = || time::time(text).ok_or_else(|| unreadable("a time", text));
+    let timestamp = || time::timestamp(text, false).ok_or_else(|| unreadable("a timestamp", text));
+    Ok(match kind {
         Kind::Date => match time::date(text).ok_or_else(|| unreadable("a date", text))? {
-            Endless::Value(days) => json::int(out, days),
-            Endless::Future => json::int(out, FUTURE_DAY),
-            Endless::Past => json::int(out, PAST_DAY),
+            Endless::Value(days) => days,
+            Endless::Future => FUTURE_DAY,
+            Endless::Past => PAST_DAY,
         },
-        Kind::TimeMs => json::int(out, time::time(text).ok_or_else(|| unreadable("a time", text))? / 1000),
-        Kind::TimeUs => json::int(out, time::time(text).ok_or_else(|| unreadable("a time", text))?),
+        Kind::TimeMs => time()? / 1000,
+        Kind::TimeUs => time()?,
+        Kind::TimestampMs => match timestamp()? {
+            Endless::Value(us) => us.div_euclid(1000),
+            Endless::Future => FUTURE_MS,
+            Endless::Past => PAST_MS,
+        },
+        Kind::TimestampUs => match timestamp()? {
+            Endless::Value(us) => us,
+            Endless::Future => i64::MAX,
+            Endless::Past => i64::MIN,
+        },
+        Kind::IntervalUs => {
+            // A month is 30.4375 days, which is a whole number of microseconds.
+            const MONTH_US: i64 = 2_629_800_000_000;
+            let bad = || unreadable("an interval", text);
+            let i = time::interval(text).ok_or_else(bad)?;
+            let months = i.months.checked_mul(MONTH_US);
+            months
+                .and_then(|m| m.checked_add(i.days.checked_mul(DAY_US)?)?.checked_add(i.us))
+                .ok_or_else(bad)?
+        }
+        _ => std::str::from_utf8(text)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| unreadable("a whole number", text))?,
+    })
+}
+
+pub fn boolean(text: &[u8]) -> Result<bool> {
+    match text {
+        b"t" | b"1" => Ok(true),
+        b"f" | b"0" => Ok(false),
+        _ => Err(unreadable("a boolean", text)),
+    }
+}
+
+/// Appends the text of a value that is a string in the message, without quotes or escapes.
+pub fn words(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
+    match kind {
+        Kind::DecimalString => out.extend_from_slice(decimal_words(text)?.as_bytes()),
+        Kind::Hstore => hstore(out, text).ok_or_else(|| unreadable("an hstore", text))?,
+        Kind::Hex => out.extend_from_slice(utf8(hex_digits(text)?)?.as_bytes()),
+        Kind::Base64 => json::base64_text(out, &binary(kind, text)?),
         Kind::TimeTz => {
-            let us = time::time_tz(text).ok_or_else(|| unreadable("a time with time zone", text))?;
-            out.push(b'"');
-            clock(out, us);
-            out.extend_from_slice(b"Z\"");
-        }
-        Kind::TimestampMs => {
-            let ms = match time::timestamp(text, false).ok_or_else(|| unreadable("a timestamp", text))? {
-                Endless::Value(us) => us.div_euclid(1000),
-                Endless::Future => FUTURE_MS,
-                Endless::Past => PAST_MS,
-            };
-            json::int(out, ms);
-        }
-        Kind::TimestampUs => {
-            let us = match time::timestamp(text, false).ok_or_else(|| unreadable("a timestamp", text))? {
-                Endless::Value(us) => us,
-                Endless::Future => i64::MAX,
-                Endless::Past => i64::MIN,
-            };
-            json::int(out, us);
+            clock(out, time::time_tz(text).ok_or_else(|| unreadable("a time with time zone", text))?);
+            out.push(b'Z');
         }
         Kind::TimestampTz(digits) => {
             match time::timestamp(text, true).ok_or_else(|| unreadable("a timestamp with time zone", text))? {
                 Endless::Value(us) => {
-                    out.push(b'"');
                     let (y, m, d) = time::civil(us.div_euclid(DAY_US));
                     date_text(out, y, m, d);
                     out.push(b'T');
@@ -331,41 +364,104 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
                         padded(out, us % 1_000_000, 6);
                         out.truncate(start + usize::from(*digits));
                     }
-                    out.extend_from_slice(b"Z\"");
+                    out.push(b'Z');
                 }
-                Endless::Future => out.extend_from_slice(b"\"infinity\""),
-                Endless::Past => out.extend_from_slice(b"\"-infinity\""),
+                Endless::Future => out.extend_from_slice(b"infinity"),
+                Endless::Past => out.extend_from_slice(b"-infinity"),
             }
         }
-        Kind::IntervalUs | Kind::IntervalText => {
-            let i = time::interval(text).ok_or_else(|| unreadable("an interval", text))?;
-            if *kind == Kind::IntervalUs {
-                // A month is 30.4375 days, which is a whole number of microseconds.
-                const MONTH_US: i64 = 2_629_800_000_000;
-                let total =
-                    i.months.checked_mul(MONTH_US).and_then(|m| m.checked_add(i.days.checked_mul(DAY_US)?));
-                let total =
-                    total.and_then(|t| t.checked_add(i.us)).ok_or_else(|| unreadable("an interval", text))?;
-                json::int(out, total);
-            } else {
-                interval_text(out, i);
-            }
+        Kind::IntervalText => {
+            interval_text(out, time::interval(text).ok_or_else(|| unreadable("an interval", text))?);
         }
-        Kind::Base64 | Kind::Hex => {
-            let hex = text.strip_prefix(b"\\x").ok_or_else(|| unreadable("bytes", b"<binary>"))?;
-            if *kind == Kind::Hex {
-                json::string(out, utf8(hex)?);
-            } else {
-                json::base64(out, &unhex(hex).ok_or_else(|| unreadable("bytes", b"<binary>"))?);
+        _ => out.extend_from_slice(utf8(text)?.as_bytes()),
+    }
+    Ok(())
+}
+
+fn decimal_words(text: &[u8]) -> Result<&str> {
+    match text {
+        b"NaN" => Ok("NAN"),
+        b"Infinity" => Ok("POSITIVE_INFINITY"),
+        b"-Infinity" => Ok("NEGATIVE_INFINITY"),
+        _ => utf8(text),
+    }
+}
+
+fn hex_digits(text: &[u8]) -> Result<&[u8]> {
+    text.strip_prefix(b"\\x").ok_or_else(|| unreadable("bytes", b"<binary>"))
+}
+
+/// The bytes of a `bytea`, `bit` or `varbit`.
+pub fn binary(kind: &Kind, text: &[u8]) -> Result<Vec<u8>> {
+    if *kind == Kind::Bits {
+        return bits(text).ok_or_else(|| unreadable("bits", text));
+    }
+    unhex(hex_digits(text)?).ok_or_else(|| unreadable("bytes", b"<binary>"))
+}
+
+/// `-$1,234.50` without the sign of the currency and the commas.
+#[must_use]
+pub fn plain_money(text: &[u8]) -> SmallVec<[u8; 32]> {
+    text.iter().copied().filter(|b| !matches!(b, b'$' | b',')).collect()
+}
+
+/// Writes one value as JSON.
+pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
+    match kind {
+        Kind::Text | Kind::Uuid => json::string(out, utf8(text)?),
+        Kind::Int => {
+            // Already the right text, so it is only checked.
+            let digits = text.strip_prefix(b"-").unwrap_or(text);
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return Err(unreadable("a whole number", text));
             }
+            out.extend_from_slice(text);
         }
-        Kind::Bit => out.extend_from_slice(match text {
-            b"1" => b"true",
-            b"0" => b"false",
-            _ => return Err(unreadable("a bit", text)),
-        }),
-        Kind::Bits => json::base64(out, &bits(text).ok_or_else(|| unreadable("bits", text))?),
-        Kind::Array(element, delimiter) => array(out, element, *delimiter, text)?,
+        Kind::Bool | Kind::Bit => out.extend_from_slice(if boolean(text)? { b"true" } else { b"false" }),
+        Kind::Real | Kind::Float | Kind::DecimalDouble => number(out, text)?,
+        Kind::Date
+        | Kind::TimeMs
+        | Kind::TimeUs
+        | Kind::TimestampMs
+        | Kind::TimestampUs
+        | Kind::IntervalUs => json::int(out, whole(kind, text)?),
+        // Their texts never need escapes.
+        Kind::TimeTz | Kind::TimestampTz(_) | Kind::IntervalText => {
+            out.push(b'"');
+            words(out, kind, text)?;
+            out.push(b'"');
+        }
+        Kind::DecimalString => json::string(out, decimal_words(text)?),
+        Kind::Hex => json::string(out, utf8(hex_digits(text)?)?),
+        Kind::Hstore => {
+            let mut plain = Vec::with_capacity(text.len());
+            words(&mut plain, kind, text)?;
+            json::string(out, utf8(&plain)?);
+        }
+        Kind::Bytes | Kind::Base64 | Kind::Bits => json::base64(out, &binary(kind, text)?),
+        Kind::Money(decimal) => write(out, decimal, &plain_money(text))?,
+        Kind::DecimalPrecise(fixed) => match precise(*fixed, text)? {
+            None => out.extend_from_slice(b"null"),
+            Some((_, bytes)) if fixed.is_some() => json::base64(out, &bytes),
+            Some((scale, bytes)) => {
+                out.extend_from_slice(b"{\"scale\":");
+                json::int(out, scale);
+                out.extend_from_slice(b",\"value\":");
+                json::base64(out, &bytes);
+                out.push(b'}');
+            }
+        },
+        Kind::Point | Kind::Box | Kind::Polygon | Kind::Circle => shape_json(out, &shape(kind, text)?)?,
+        Kind::Array(element, delimiter) => walk_array(text, *delimiter, |step| {
+            match step {
+                Step::Open => out.push(b'['),
+                Step::Close => out.push(b']'),
+                Step::Comma => out.push(b','),
+                Step::Item(None) => out.extend_from_slice(b"null"),
+                Step::Item(Some(value)) => write(out, element, value)?,
+            }
+            Ok(())
+        })?,
     }
     Ok(())
 }
@@ -391,24 +487,23 @@ fn hstore(out: &mut Vec<u8>, text: &[u8]) -> Option<()> {
         json::string(into, std::str::from_utf8(&word).ok()?);
         Some(rest)
     }
-    let mut object = b"{".to_vec();
+    out.push(b'{');
     let mut rest = text;
     while !rest.is_empty() {
-        if object.len() > 1 {
-            object.push(b',');
+        if rest.len() < text.len() {
+            out.push(b',');
             rest = rest.strip_prefix(b", ")?;
         }
-        rest = quoted(rest, &mut object)?.strip_prefix(b"=>")?;
-        object.push(b':');
+        rest = quoted(rest, out)?.strip_prefix(b"=>")?;
+        out.push(b':');
         if let Some(after) = rest.strip_prefix(b"NULL") {
-            object.extend_from_slice(b"null");
+            out.extend_from_slice(b"null");
             rest = after;
         } else {
-            rest = quoted(rest, &mut object)?;
+            rest = quoted(rest, out)?;
         }
     }
-    object.push(b'}');
-    json::string(out, std::str::from_utf8(&object).ok()?);
+    out.push(b'}');
     Some(())
 }
 
@@ -423,54 +518,80 @@ fn coordinates(text: &[u8]) -> Result<Vec<(f64, &str)>> {
         .collect()
 }
 
-/// "Well-known binary" of a shape, the standard form of the OGC: byte order, shape, then its numbers.
-fn wkb(out: &mut Vec<u8>, head: &[u32], numbers: impl Iterator<Item = f64>) {
-    let mut bytes = vec![1]; // lowest byte first
-    head.iter().for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
-    numbers.for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
-    out.extend_from_slice(b"\"wkb\":");
-    json::base64(out, &bytes);
-    out.extend_from_slice(b",\"srid\":null");
+/// A number, and how Postgres printed it.
+type Printed<'t> = (f64, &'t str);
+
+pub enum Shape<'t> {
+    Point(Printed<'t>, Printed<'t>),
+    /// The centre and the radius.
+    Circle(Printed<'t>, Printed<'t>, Printed<'t>),
+    /// The corners of a box or polygon; the last one repeats the first.
+    Ring(Vec<f64>, &'static str),
 }
 
-fn point(out: &mut Vec<u8>, (x, x_text): (f64, &str), (y, y_text): (f64, &str)) -> Result<()> {
-    out.extend_from_slice(b"{\"x\":");
-    number(out, x_text.as_bytes())?;
-    out.extend_from_slice(b",\"y\":");
-    number(out, y_text.as_bytes())?;
-    out.push(b',');
-    wkb(out, &[1], [x, y].into_iter());
-    out.push(b'}');
-    Ok(())
-}
-
-fn shape(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
+pub fn shape<'t>(kind: &Kind, text: &'t [u8]) -> Result<Shape<'t>> {
     let numbers = coordinates(text)?;
-    let (ring, name): (Vec<f64>, _) = match (kind, numbers.as_slice()) {
-        (Kind::Point, [x, y]) => return point(out, *x, *y),
-        (Kind::Circle, [x, y, (_, radius)]) => {
+    Ok(match (kind, numbers.as_slice()) {
+        (Kind::Point, [x, y]) => Shape::Point(*x, *y),
+        (Kind::Circle, [x, y, radius]) => Shape::Circle(*x, *y, *radius),
+        (Kind::Box, [(x1, _), (y1, _), (x2, _), (y2, _)]) => {
+            Shape::Ring(vec![*x1, *y1, *x1, *y2, *x2, *y2, *x2, *y1, *x1, *y1], "box")
+        }
+        (Kind::Polygon, all @ [first, second, ..]) if all.len().is_multiple_of(2) => {
+            Shape::Ring(all.iter().chain([first, second]).map(|(n, _)| *n).collect(), "polygon")
+        }
+        _ => return Err(unreadable("a shape", text)),
+    })
+}
+
+/// "Well-known binary" of a shape, the standard form of the OGC: byte order, shape, then its numbers.
+fn wkb(head: &[u32], numbers: &[f64]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(1 + head.len() * 4 + numbers.len() * 8);
+    bytes.push(1); // lowest byte first
+    head.iter().for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
+    numbers.iter().for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()));
+    bytes
+}
+
+#[must_use]
+pub fn point_wkb(x: f64, y: f64) -> Vec<u8> {
+    wkb(&[1], &[x, y])
+}
+
+#[must_use]
+pub fn ring_wkb(corners: &[f64]) -> Vec<u8> {
+    // A Postgres value is at most 1 GB, so the count always fits.
+    wkb(&[3, 1, u32::try_from(corners.len() / 2).unwrap_or(u32::MAX)], corners)
+}
+
+fn shape_json(out: &mut Vec<u8>, shape: &Shape<'_>) -> Result<()> {
+    let point = |out: &mut Vec<u8>, (x, x_text): Printed<'_>, (y, y_text): Printed<'_>| -> Result<()> {
+        out.extend_from_slice(b"{\"x\":");
+        number(out, x_text.as_bytes())?;
+        out.extend_from_slice(b",\"y\":");
+        number(out, y_text.as_bytes())?;
+        out.extend_from_slice(b",\"wkb\":");
+        json::base64(out, &point_wkb(x, y));
+        out.extend_from_slice(b",\"srid\":null}");
+        Ok(())
+    };
+    match shape {
+        Shape::Point(x, y) => point(out, *x, *y)?,
+        Shape::Circle(x, y, (_, radius)) => {
             out.extend_from_slice(b"{\"center\":");
             point(out, *x, *y)?;
             out.extend_from_slice(b",\"radius\":");
             number(out, radius.as_bytes())?;
             out.push(b'}');
-            return Ok(());
         }
-        (Kind::Box, [(x1, _), (y1, _), (x2, _), (y2, _)]) => {
-            (vec![*x1, *y1, *x1, *y2, *x2, *y2, *x2, *y1, *x1, *y1], "box")
+        Shape::Ring(corners, name) => {
+            out.extend_from_slice(b"{\"wkb\":");
+            json::base64(out, &ring_wkb(corners));
+            out.extend_from_slice(b",\"srid\":null,\"extensions\":{\"type\":");
+            json::string(out, name);
+            out.extend_from_slice(b"}}");
         }
-        // The last corner of a ring repeats the first.
-        (Kind::Polygon, all @ [first, second, ..]) if all.len().is_multiple_of(2) => {
-            (all.iter().chain([first, second]).map(|(n, _)| *n).collect(), "polygon")
-        }
-        _ => return Err(unreadable("a shape", text)),
-    };
-    out.push(b'{');
-    let corners = u32::try_from(ring.len() / 2).map_err(|_| unreadable("a shape", text))?;
-    wkb(out, &[3, 1, corners], ring.into_iter());
-    out.extend_from_slice(b",\"extensions\":{\"type\":");
-    json::string(out, name);
-    out.extend_from_slice(b"}}");
+    }
     Ok(())
 }
 
@@ -515,14 +636,8 @@ fn interval_text(out: &mut Vec<u8>, i: time::Interval) {
     let (h, m, s) = (i.us / 3_600_000_000, i.us / 60_000_000 % 60, i.us % 60_000_000);
     let sign = if s < 0 { "-" } else { "" };
     // Writing to memory cannot fail.
-    let _ = write!(
-        out,
-        "\"P{}Y{}M{}DT{h}H{m}M{sign}{}",
-        i.months / 12,
-        i.months % 12,
-        i.days,
-        s.abs() / 1_000_000
-    );
+    let _ =
+        write!(out, "P{}Y{}M{}DT{h}H{m}M{sign}{}", i.months / 12, i.months % 12, i.days, s.abs() / 1_000_000);
     if s % 1_000_000 != 0 {
         out.push(b'.');
         padded(out, s.abs() % 1_000_000, 6);
@@ -530,7 +645,7 @@ fn interval_text(out: &mut Vec<u8>, i: time::Interval) {
             out.pop();
         }
     }
-    out.extend_from_slice(b"S\"");
+    out.push(b'S');
 }
 
 fn unhex(hex: &[u8]) -> Option<Vec<u8>> {
@@ -555,12 +670,12 @@ fn bits(text: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn precise(out: &mut Vec<u8>, scale: Option<i32>, text: &[u8]) -> Result<()> {
+/// The scale, and the unscaled number as bytes (two's complement, highest first). `None` for `NaN` and infinity.
+pub fn precise(scale: Option<i32>, text: &[u8]) -> Result<Option<(i32, Vec<u8>)>> {
     if matches!(text, b"NaN" | b"Infinity" | b"-Infinity") {
         // Stopping would block every other row for one value that this format cannot hold.
         SENT_AS_NULL.fetch_add(1, Relaxed);
-        out.extend_from_slice(b"null");
-        return Ok(());
+        return Ok(None);
     }
     let bad = || unreadable("a decimal", text);
     // Without a scale in the column, 1.10 is sent as 1.1.
@@ -597,7 +712,6 @@ fn precise(out: &mut Vec<u8>, scale: Option<i32>, text: &[u8]) -> Result<()> {
     match own_scale - printed {
         0 => {}
         missing @ 1.. => (0..missing).for_each(|_| push_digit(0)),
-        // A negative scale such as numeric(3,-2) prints its zeros; they are not part of the value.
         _ => return Err(bad()),
     }
     // Two's complement, highest byte first, with room for the sign.
@@ -619,20 +733,19 @@ fn precise(out: &mut Vec<u8>, scale: Option<i32>, text: &[u8]) -> Result<()> {
         }
     }
     magnitude.reverse();
-    if scale.is_some() {
-        json::base64(out, &magnitude);
-    } else {
-        out.extend_from_slice(b"{\"scale\":");
-        json::int(out, own_scale);
-        out.extend_from_slice(b",\"value\":");
-        json::base64(out, &magnitude);
-        out.push(b'}');
-    }
-    Ok(())
+    Ok(Some((own_scale, magnitude)))
 }
 
-/// `{1,NULL,"a \"b\""}` as a JSON array; arrays inside arrays become nested JSON arrays.
-fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Result<()> {
+/// One piece of an array.
+pub enum Step<'s> {
+    Open,
+    Close,
+    Comma,
+    Item(Option<&'s [u8]>),
+}
+
+/// Reads `{1,NULL,"a \"b\""}` and gives its pieces one by one. Arrays can hold arrays.
+pub fn walk_array(text: &[u8], delimiter: u8, mut step: impl FnMut(Step<'_>) -> Result<()>) -> Result<()> {
     let bad = || unreadable("an array", text);
     // Bounds other than 1 are printed in front, such as `[0:1]={5,6}`.
     let mut rest = match text.first() {
@@ -646,20 +759,20 @@ fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Resul
         match *b {
             b'{' => {
                 depth += 1;
-                out.push(b'[');
+                step(Step::Open)?;
                 rest = tail;
                 need_value = tail.first() != Some(&b'}');
             }
             b'}' if !need_value => {
                 depth = depth.checked_sub(1).ok_or_else(bad)?;
-                out.push(b']');
+                step(Step::Close)?;
                 rest = tail;
                 if depth == 0 {
                     return if rest.is_empty() { Ok(()) } else { Err(bad()) };
                 }
             }
             b if b == delimiter && !need_value && depth > 0 => {
-                out.push(b',');
+                step(Step::Comma)?;
                 rest = tail;
                 need_value = true;
             }
@@ -679,7 +792,7 @@ fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Resul
                         b => item.push(*b),
                     }
                 }
-                write(out, element, &item)?;
+                step(Step::Item(Some(&item)))?;
                 need_value = false;
             }
             _ if need_value && depth > 0 => {
@@ -688,11 +801,7 @@ fn array(out: &mut Vec<u8>, element: &Kind, delimiter: u8, text: &[u8]) -> Resul
                     return Err(bad()); // Postgres always quotes an empty text
                 }
                 let (value, tail) = rest.split_at(end);
-                if value == b"NULL" {
-                    out.extend_from_slice(b"null")
-                } else {
-                    write(out, element, value)?
-                }
+                step(Step::Item((value != b"NULL").then_some(value)))?;
                 rest = tail;
                 need_value = false;
             }
@@ -761,6 +870,7 @@ mod tests {
             (Kind::IntervalText, "PT-0.5S", "\"P0Y0M0DT0H0M-0.5S\""),
             (Kind::Base64, "\\x00ff", "\"AP8=\""),
             (Kind::Hex, "\\x00ff", "\"00ff\""),
+            (Kind::Bytes, "\\x00ff", "\"AP8=\""),
             (Kind::Base64, "\\x0", "error"),
             (Kind::Bit, "1", "true"),
             (Kind::Bits, "0000000100000010", "\"AgE=\""),
@@ -781,6 +891,13 @@ mod tests {
         ] {
             assert_eq!(written(&kind, value), want, "{kind:?} {value}");
         }
+    }
+
+    #[test]
+    fn numbers_larger_than_a_double() {
+        assert_eq!(written(&Kind::DecimalDouble, &"9".repeat(400)), "\"Infinity\"");
+        assert_eq!(written(&Kind::DecimalDouble, &format!("-{}", "9".repeat(400))), "\"-Infinity\"");
+        assert!(written(&Kind::DecimalDouble, &format!("0.{}", "3".repeat(400))).starts_with("0.33"));
     }
 
     #[test]
@@ -819,6 +936,7 @@ mod tests {
             schema: schema.into(),
             base,
             element,
+            labels: vec![],
         };
         let catalog = Catalog::from([
             (20, t("int8", "pg_catalog", None, None)),
@@ -839,6 +957,10 @@ mod tests {
             "a user type that borrows a built-in name"
         );
         assert_eq!(resolve(9004, -1, &catalog, precise), Kind::Text);
+        // numeric(12,2), and numeric(3,-2) that holds 12300
+        assert_eq!(precision_and_scale(((12 << 16) | 2) + 4), Some((12, 2)));
+        assert_eq!(precision_and_scale(((3 << 16) | 0x7fe) + 4), Some((5, 0)));
+        assert_eq!(precision_and_scale(-1), None);
         assert_eq!(resolve(4242, -1, &catalog, precise), Kind::Text);
     }
 

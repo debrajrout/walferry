@@ -3,7 +3,7 @@
 import argparse, collections, json, os, pathlib, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).parent
-RUNS = [["copy", "--stops", "15", "--how", "kill"], ["mix", "--servers", "--stops", "25"], ["fill", "--servers", "--stops", "12"]]
+RUNS = [["copy", "--stops", "15", "--how", "kill"], ["mix", "--avro", "--servers", "--stops", "25"], ["fill", "--servers", "--stops", "12"]]
 
 
 def main():

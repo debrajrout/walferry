@@ -68,7 +68,7 @@ def from_debezium(typ, v):
         return v
     if t in NUM:
         return _number(v)
-    if t in FLOAT:
+    if t in FLOAT:  # Avro has real 4-byte numbers, and Postgres prints the shortest text for them
         return repr(float(v))
     if t in ("json", "jsonb"):
         return json.dumps(json.loads(v, parse_float=Decimal), sort_keys=True, default=str)

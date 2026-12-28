@@ -161,8 +161,8 @@ spec:
 class Walferry:
     heap, service = "", "walferry"
 
-    def __init__(self, delivery):
-        self.name, self.delivery = f"walferry {delivery}", delivery
+    def __init__(self, delivery, compression=None):
+        self.name, self.delivery, self.compression = f"walferry {delivery} {compression or ''}".strip(), delivery, compression
 
     def topic(self, i):
         return f"w{i}.public.orders"
@@ -172,6 +172,8 @@ class Walferry:
 
     def prepare(self, n):
         text = '[http]\nlisten = "0.0.0.0:8083"\n[kafka]\nbrokers = "kafka:9092"\n'
+        if self.compression:
+            text += f'options = {{ "compression.type" = "{self.compression}" }}\n'
         for i in range(n):
             text += f"""[[pipeline]]
 name = "p{i}"
@@ -352,7 +354,8 @@ def cell(tool, workload, n):
         res["ok"] = not (bad["lost"] or bad["out_of_order"] or bad["unknown"])
     except Exception as e:
         res |= {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
-        logs = sh("docker", "logs", "--tail", "400", f"{PROJECT}-{tool.service}-1", check=False)
+        p = subprocess.run(["docker", "logs", "--tail", "400", f"{PROJECT}-{tool.service}-1"], capture_output=True, text=True)
+        logs = p.stdout + p.stderr
         RUN.mkdir(exist_ok=True)
         (RUN / f"fail-{tool.service}-{workload}-{n}-{int(time.time())}.log").write_text(logs)
     finally:
@@ -371,7 +374,7 @@ def main():
         for c in a.cells.split(","):
             w, n = c.split(":")
             start = time.time()
-            r = cell(Walferry(t.split(":")[1]) if t.startswith("walferry") else Debezium(t.split(":")[1], t.endswith(":tuned")) if t.startswith("debezium") else DeltaForge(), w, int(n))
+            r = cell(Walferry(*t.split(":")[1:]) if t.startswith("walferry") else Debezium(t.split(":")[1], t.endswith(":tuned")) if t.startswith("debezium") else DeltaForge(), w, int(n))
             r["cell_s"] = round(time.time() - start)
             print(json.dumps(r), flush=True)
             with open(a.out, "a") as f:

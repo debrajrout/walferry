@@ -11,12 +11,13 @@ The checker is a separate Python program. It shares no code with the connector.
 | File | What it does |
 |---|---|
 | `crash.py` | Runs one scenario and stops or kills the tool while it works. Then it compares the result. |
-| `edge.py` | 15 special cases, one after the other on one stack. |
-| `same.py` | Checks that walferry and Debezium write the same message for the same change. |
-| `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. |
+| `edge.py` | 16 special cases, one after the other on one stack. |
+| `same.py` | Checks that walferry and Debezium write the same message for the same change. With `--avro` it compares Avro messages and their schemas. With `--theirs` it prints only what Debezium sends. |
+| `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. Its `mix` lab runs with Avro. |
+| `wire.py` | Helper for the other scripts: reads and decodes Kafka messages, JSON or Avro. An Avro message names its schema by number. |
 | `test_check.py` | Tests of the checker itself. It must catch each kind of damage. |
 | `compare.py`, `history.py`, `values.py` | Helpers: the expected history, the comparison and the value reading. |
-| `compose.yaml`, `walferry.toml` | The Postgres 17 and Kafka 4.1.1 stack, and a walferry config for the lab. |
+| `compose.yaml`, `walferry.toml`, `avro.toml` | The Postgres 17, Kafka 4.1.1 and Schema Registry 8.3.0 stack, and the walferry configs for the lab (`avro.toml` for Avro). |
 
 ### `crash.py`
 
@@ -28,7 +29,8 @@ Scenarios:
 
 Main options: `--tool walferry|debezium`, `--version` (Debezium version, default `3.8.0.Final`),
 `--rows`, `--stops` (default 4), `--how kill|stop|both|restart`, `--servers` (also crash Postgres and
-Kafka now and then), `--cpus` (slows walferry, so more kills land in the middle of work), `--seed`.
+Kafka now and then), `--avro` (for walferry: Avro messages, with a schema registry), `--cpus` (slows walferry,
+so more kills land in the middle of work), `--seed`.
 
 ### `edge.py`
 
@@ -51,7 +53,7 @@ Odd situations, one after the other. Run all, or name the cases you want.
   moves, so Postgres can drop old log files.
 - `large_rows`: 20 MB and 30 MB text values arrive intact. An unchanged large value in an update arrives as
   Debezium's placeholder text.
-- `huge_transaction`: 2 million rows in one transaction, in a 256 MB container, without a restart.
+- `huge_transaction`: 2 million rows in one transaction and a slow Kafka, in a 128 MB container, without a restart.
 - `table_added_later`: a table added to the publication while walferry runs is copied, including the rows of
   a transaction that was open at that time.
 - `at_least_once`: four hard kills during inserts. Every row still arrives. Repeats are allowed in this mode.
@@ -61,6 +63,8 @@ Odd situations, one after the other. Run all, or name the cases you want.
   `"Order Lines"` is `Order_Lines`.
 - `text_keys`: a table keyed by text, number and uuid, with tricky sort orders, `NaN` and `Infinity`. The
   copy neither skips nor repeats rows.
+- `avro_and_its_registry`: the schema registry goes away and comes back, columns are added, dropped and widened,
+  and a change that readers cannot follow waits until a person allows it.
 
 ### `same.py`
 
@@ -94,9 +98,12 @@ Run these from the repository root:
 
 ```sh
 python -m unittest discover lab/check            # checker tests, no containers
-LAB=5 python lab/check/edge.py                   # all 15 cases
+LAB=5 python lab/check/edge.py                   # all 16 cases
 LAB=5 python lab/check/edge.py reset lost_position
 LAB=7 python lab/check/same.py                   # walferry and Debezium messages
+LAB=8 python lab/check/same.py --avro            # Avro messages and their schemas
+LAB=7 python lab/check/same.py --theirs TABLE    # only what Debezium sends, for the named tables
+python lab/check/crash.py mix --avro --servers --stops 25
 python lab/check/crash.py copy --stops 15 --how kill
 python lab/check/crash.py mix --servers --stops 25
 python lab/check/gate.py --stops 1000            # long run, three labs at once

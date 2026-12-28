@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::{ClientContext, DefaultClientContext};
-use rdkafka::config::ClientConfig;
+use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
 use rdkafka::consumer::{BaseConsumer, Consumer as _, ConsumerContext};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{DeliveryResult, Message as _};
@@ -35,6 +35,13 @@ impl ClientContext for Reader {
     fn error(&self, e: KafkaError, reason: &str) {
         if !matches!(e, KafkaError::Global(RDKafkaErrorCode::PartitionEOF)) {
             tracing::warn!(error = %e, reason, "Kafka");
+        }
+    }
+
+    fn log(&self, level: RDKafkaLogLevel, fac: &str, message: &str) {
+        // The user's settings are for writing; that a reader ignores some of them is no news.
+        if fac != "CONFWARN" {
+            DefaultClientContext.log(level, fac, message);
         }
     }
 }
@@ -112,12 +119,16 @@ impl Sink {
         let transactional = pipeline.delivery == Delivery::ExactlyOnce;
         let mut c = ClientConfig::new();
         // Defaults that the user may change.
-        c.set("compression.type", "lz4")
+        // zstd at its fastest level: about half the size of lz4 for 3% more CPU (lab/baseline/compress.py).
+        c.set("compression.type", "zstd")
             .set("linger.ms", "5")
             .set("batch.size", "1000000")
             .set("message.max.bytes", MAX_MESSAGE_BYTES);
         for (key, value) in client(kafka)?.config_map() {
             c.set(key, value);
+        }
+        if c.get("compression.type") == Some("zstd") && c.get("compression.level").is_none() {
+            c.set("compression.level", "1");
         }
         let max_message = c.get("message.max.bytes").unwrap_or(MAX_MESSAGE_BYTES).to_owned();
         let max_message_kb = max_message.parse::<u32>().context("message.max.bytes")? / 1024;
@@ -130,7 +141,9 @@ impl Sink {
                 "queue.buffering.max.kbytes",
                 (pipeline.buffer_mb * 1024).max(max_message_kb + 1024).to_string(),
             )
-            .set("queue.buffering.max.messages", "1000000")
+            // The limit above counts only the messages. The library also needs about 250 bytes for each,
+            // so small ones are limited by their number.
+            .set("queue.buffering.max.messages", (pipeline.buffer_mb * 1024).to_string())
             .set("delivery.report.only.error", "true");
         if transactional {
             c.set("transactional.id", format!("walferry-{}", pipeline.name))

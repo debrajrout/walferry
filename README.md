@@ -7,6 +7,22 @@ connector, so tools that read Debezium topics can read walferry's topics too.
 **Status: version 0.1.0, not released, never used in production.** The connector works in its tests.
 Do not use it for anything important yet.
 
+## Why walferry
+
+Each point has a test in this repository that you can run yourself.
+
+- **Keeps what Debezium loses.** Real nulls, large unchanged values, nested arrays and more:
+  [the full list](docs/COMPARISON.md).
+- **Small.** One pipeline used 44 MB of memory where Debezium used 667 MB or more, and it caught up about 3 times
+  as fast ([numbers and method](lab/baseline/README.md)). Two million rows in one transaction pass in a 128 MB
+  container, also when Kafka is slow.
+- **Exactly once by default**, for readers that use `read_committed`. The crash tests kill walferry, Postgres and
+  Kafka at random moments, then compare every row.
+- **Small messages in Kafka.** A shop row takes 81 bytes with the default zstd, 148 with lz4 and 802 without
+  compression ([how it was measured](lab/baseline/README.md#size-and-cpu-per-format-compresspy)).
+
+Debezium has many years of production use, and walferry has none yet.
+
 ## Goals, in this order
 
 1. **Correct.** No change is lost, changed or reordered, including when any part crashes.
@@ -16,8 +32,17 @@ Do not use it for anything important yet.
 4. **Gentle on the source database.** No triggers, no extra tables, no blocked DDL.
 
 Not planned for the first version: other databases, other destinations, a UI, custom transforms.
+See [ROADMAP.md](ROADMAP.md).
 
-## Quick start
+## Try it
+
+[examples/quickstart](examples/quickstart) starts Postgres, Kafka and walferry with a demo table:
+
+```sh
+cd examples/quickstart && docker compose up -d --build
+```
+
+## Set it up
 
 1. Write a config file, `config.toml`. Each setting is explained in [docs/CONFIG.md](docs/CONFIG.md).
 
@@ -135,29 +160,22 @@ The default address is `127.0.0.1:8080`. There is no login, so keep it on a priv
 - `/status`: JSON, one entry per pipeline.
 - `/metrics`: Prometheus text format.
 
-## Types
+## Message formats
 
-With matching type settings (see [docs/CONFIG.md](docs/CONFIG.md)), values are written the way Debezium 3.8.0
-writes them. The test kit compared 684 messages with about 70 types and values, in 3 option sets. Each
-message matched Debezium field by field.
+JSON, or Avro with a schema registry (`encoding = "avro"`). Both have Debezium's shape: the full envelope with
+`before`, `after` and `source`, or flat rows. Messages are compressed with zstd by default.
 
-These differences are kept on purpose, because Debezium loses data in these cases:
+With matching type settings, values are written the way Debezium 3.8.0 writes them. The test kit compares more
+than 1,100 messages for each format, with about 70 types and values in 4 sets of options, field by field.
+Where they differ, it is because Debezium loses or changes the value. [docs/COMPARISON.md](docs/COMPARISON.md)
+lists every case.
 
-- `name` columns: Debezium sends null.
-- Unchanged large `bytea` values in base64 mode: Debezium sends null.
-- Numeric arrays that hold `NaN`: Debezium sends null for the whole array.
-- Multirange, `pg_lsn`, `point[]`, `interval[]`, `money[]` and composite types: Debezium leaves the
-  column out. walferry sends text or an array.
-
-These differ by design: the `source.version` value, and the topic prefix (you set it).
-
-A type that walferry does not know is written as the text Postgres prints for it. The pipeline keeps
-running. The options for decimals, times, binary and intervals are in [docs/CONFIG.md](docs/CONFIG.md).
+A type that walferry does not know is written as the text Postgres prints for it. The pipeline keeps running.
+The options for decimals, times, binary and intervals are in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Not there yet
 
-- Avro and Schema Registry. Only JSON is written.
-- Re-reading large values that did not change in an update.
+- Re-reading large values that did not change in an update. They are sent as a placeholder, like Debezium does.
 - `TRUNCATE` is only counted and logged.
 - PostGIS types come as text.
 - Postgres versions before 15 are not supported.
@@ -167,9 +185,17 @@ running. The options for decimals, times, binary and intervals are in [docs/CONF
 ## What is here
 
 - [`docs/CONFIG.md`](docs/CONFIG.md): every setting, its default and what it means
+- [`docs/COMPARISON.md`](docs/COMPARISON.md): what differs from Debezium, with the test that shows it
 - [`docs/PLAN.md`](docs/PLAN.md): design, phases and the gate for each phase
 - [`lab/check`](lab/check): the correctness checker and the crash, edge-case and compatibility tests
 - [`lab/baseline`](lab/baseline): measures other tools and walferry on one machine and workload
+
+## Contributing
+
+Help is welcome, also from people who are new to Rust or Postgres. [CONTRIBUTING.md](CONTRIBUTING.md) shows how
+to set up and which tests to run. Questions go to
+[Discussions](https://github.com/debrajrout/walferry/discussions), security problems to
+[SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -1,0 +1,84 @@
+name: Bug report
+description: Report unexpected behavior with a small reproduction.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For setup questions, visit [Discussions](https://github.com/debrajrout/walferry/discussions).
+        Report vulnerabilities [privately](https://github.com/debrajrout/walferry/security/advisories/new).
+        **Remove passwords, row data, customer data and internal host names before you post.**
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of walferry is involved?
+      options:
+        - Streaming
+        - Backfill
+        - Message format (JSON)
+        - Message format (Avro)
+        - Kafka
+        - Deployment
+        - Documentation
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: walferry
+    attributes:
+      label: "walferry version or commit"
+      placeholder: "for example 0.1.0 or a commit id"
+    validations:
+      required: true
+  - type: input
+    id: postgres
+    attributes:
+      label: "PostgreSQL version"
+      placeholder: "for example 17.2"
+    validations:
+      required: true
+  - type: input
+    id: kafka
+    attributes:
+      label: "Kafka version"
+      description: "The broker version, and the client if you know it."
+      placeholder: "for example 4.1.1"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: "Config file"
+      description: "Paste the TOML file. Replace every password with a placeholder, or use password_env or password_file."
+      render: toml
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: "Output of /status"
+      description: "The JSON from the status endpoint of the HTTP address. Remove anything private."
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: "How can we reproduce it?"
+      description: "Give numbered steps and a small synthetic table or SQL. Mention any restarts, kills or retries."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "What did you expect?"
+      description: "Describe the intended outcome."
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "What happened instead?"
+      description: "Describe the impact and include sanitized log lines if you have them."
+    validations:
+      required: true

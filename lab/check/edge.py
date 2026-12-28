@@ -3,7 +3,7 @@
 import json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
 
 os.environ.setdefault("LAB", "5")
-import crash
+import crash, wire
 from confluent_kafka import Consumer, KafkaError, TopicPartition
 from crash import BROKER, HERE, KAFKA_PORT, LAB, PROJECT, TOOL_PORT, psql, sh, wait
 
@@ -19,13 +19,14 @@ def test(fn):
 class Tool:
     """One walferry container, for one pipeline with its own database."""
 
-    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m", tls='tls = "disable"', files=()):
+    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m", tls='tls = "disable"', files=(), top=""):
         self.db, self.name, self.port = db or name, f"{PROJECT}-{name}-{port}", 28200 + LAB * 10 + port
         self.config = f"""
 [http]
 listen = "0.0.0.0:8083"
 [kafka]
 brokers = "kafka:9092"
+{top}
 [[pipeline]]
 name = "{self.db}"
 slot = "{self.db}"
@@ -97,7 +98,7 @@ def read(topic, committed=True):
                 c.close()
                 return out
             raise RuntimeError(f"reading {topic}: {m and m.error()}")
-        out.append((json.loads(m.key()) if m.key() else None, json.loads(m.value()) if m.value() else None))
+        out.append((wire.decode(m.key())[0], wire.decode(m.value())[0]))
 
 
 def arrives(topic, count, seconds=30):
@@ -288,11 +289,16 @@ def large_rows():
 
 @test
 def huge_transaction():
-    """2 million rows in one transaction, in 256 MB of memory."""
+    """2 million rows in one transaction and a slow Kafka, in 128 MB of memory."""
     database("huge", "create table t (id int primary key, a text); create publication p for table t;")
-    tool = Tool("huge").start()
-    sql("huge", "insert into t select g, md5(g::text) from generate_series(1, 2000000) g")
-    wait("all rows", lambda: tool.status()["changes"] == 2_000_000 and tool.status()["lag_bytes"] < 1000, 60)
+    tool = Tool("huge", memory="128m").start()
+    kafka = f"{PROJECT}-kafka-1"
+    sh("docker", "update", "--cpus", "0.5", kafka)
+    try:
+        sql("huge", "insert into t select g, md5(g::text) from generate_series(1, 2000000) g")
+        wait("all rows", lambda: tool.status()["changes"] == 2_000_000 and tool.status()["lag_bytes"] < 1000, 120)
+    finally:
+        sh("docker", "update", "--cpus", "4", kafka)
     text = sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", tool.name)
     print("    memory:", text.strip())
     eq(tool.status()["restarts"], 0)
@@ -393,10 +399,52 @@ def text_keys():
     eq(len({json.dumps(k) for k, _ in got}), 30002)
 
 
+@test
+def avro_and_its_registry():
+    """The registry goes away and comes back, tables change, and a change that readers cannot follow must wait for a person."""
+    database("avro", """create table t (id int primary key, a text not null, b int);
+        create publication p for all tables; insert into t values (1, 'x', 1);""")
+    tool = Tool("avro", extra='encoding = "avro"', top='[schema_registry]\nurl = "http://registry:8081"').start(None)
+    tool.wait("retrying", 60)
+    assert "schema registry" in tool.status()["error"], tool.status()
+    box = f"{PROJECT}-registry-1"
+    env = {"KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT), "REGISTRY_PORT": str(wire.REGISTRY_PORT)}
+    sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), "up", "-d", "registry", env=env)
+    try:
+        wait("the registry", lambda: wire.registry("/subjects") is not None, 60, 0.5)
+        tool.wait("running", 60)
+        arrives("avro.public.t", 1, 60)
+        # Columns that readers can follow: added (also NOT NULL), dropped, and made wider. A delete has no `a`, although it is NOT NULL.
+        sql("avro", """alter table t add c numeric(9,2) not null default 1.5; insert into t values (2, 'y', 2, 2.5); alter table t drop b;
+            insert into t values (3, 'z', 3.5); alter table t alter id type bigint; insert into t values (5000000000, 'w', 4); delete from t where id = 3;""")
+        got = arrives("avro.public.t", 6)
+        eq(ops(got), "rcccd.")
+        eq([(v["after"] or v["before"]) for _, v in got if v], [
+            {"id": 1, "a": "x", "b": 1}, {"id": 2, "a": "y", "b": 2, "c": "2.50"}, {"id": 3, "a": "z", "c": "3.50"},
+            {"id": 5000000000, "a": "w", "c": "4.00"}, {"id": 3, "a": None, "c": None}])
+        # Known tables go on while the registry is away; a table that is new must wait for it.
+        sh("docker", "stop", "-t", "5", box)
+        sql("avro", "insert into t values (6, 'away', 1)")
+        arrives("avro.public.t", 7)
+        sql("avro", "create table late (id int primary key); insert into late values (1)")
+        tool.wait("retrying", 60)
+        sh("docker", "start", box)
+        eq(arrives("avro.public.late", 1, 90)[0][0], {"id": 1})
+        # From text to a number: the registry refuses, nothing is lost, and it goes on when a person allows it.
+        sql("avro", "alter table t alter a type int using length(a); insert into t values (7, 70, 1);")
+        wait("the refusal", lambda: "compatibility" in (tool.status()["error"] or ""), 60, 0.5)
+        assert tool.get("/readyz")[0] == 503, "not healthy while it cannot go on"
+        wire.registry("/config/avro.public.t-value", {"compatibility": "NONE"}, "PUT")
+        got = arrives("avro.public.t", 8, 60)
+        eq((got[-1][1]["after"]["id"], got[-1][1]["after"]["a"]), (7, 70))
+    finally:
+        sh("docker", "rm", "-f", box, check=False)
+
+
 def main():
     wanted = [t for t in TESTS if not sys.argv[1:] or t.__name__ in sys.argv[1:]]
     dc = lambda *args: sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args,
-                          env={"KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT)})
+                          env={"KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT), "REGISTRY_PORT": str(wire.REGISTRY_PORT)})
 
     def clean():
         names = sh("docker", "ps", "-aq", "--filter", f"name=^{PROJECT}-").split()

@@ -1,0 +1,30 @@
+# Postgres, Kafka and walferry with a small demo shop. For trying it out only: one Kafka broker and no TLS.
+name: walferry-quickstart
+services:
+  postgres:
+    image: postgres:17
+    command: postgres -c wal_level=logical
+    environment: { POSTGRES_PASSWORD: demo, POSTGRES_DB: shop }
+    volumes: ["./shop.sql:/docker-entrypoint-initdb.d/shop.sql:ro"]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 60 }
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: IN://:9092,CTL://:9093
+      KAFKA_ADVERTISED_LISTENERS: IN://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: IN:PLAINTEXT,CTL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: IN
+      KAFKA_CONTROLLER_LISTENER_NAMES: CTL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck: { test: ["CMD", "nc", "-z", "localhost", "9092"], interval: 1s, retries: 60 }
+  walferry:
+    build: ../..
+    depends_on: { postgres: { condition: service_healthy }, kafka: { condition: service_healthy } }
+    environment: { PG_PASSWORD: demo }
+    volumes: ["./walferry.toml:/etc/walferry.toml:ro"]
+    ports: ["127.0.0.1:8080:8080"]

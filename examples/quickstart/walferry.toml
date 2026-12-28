@@ -1,0 +1,19 @@
+[http]
+listen = "0.0.0.0:8080" # inside the container; compose.yaml opens it only to this machine
+
+[kafka]
+brokers = "kafka:9092"
+
+[[pipeline]]
+name = "shop"
+slot = "shop"
+publication = "shop"
+tables = ["public.orders"] # walferry creates the publication for these
+topic_prefix = "shop"
+
+[pipeline.postgres]
+host = "postgres"
+database = "shop"
+user = "postgres"
+password_env = "PG_PASSWORD"
+tls = "disable"

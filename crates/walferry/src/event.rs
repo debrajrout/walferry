@@ -6,12 +6,16 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 use thiserror::Error;
 
+use crate::avro;
 use crate::json;
 use crate::pgoutput::Cell;
 use crate::types::{self, Kind, ValueError};
 
 /// What Debezium sends when Postgres did not include a large unchanged value.
 pub const UNAVAILABLE: &str = "__debezium_unavailable_value";
+
+/// The same as a uuid: Java's `UUID.nameUUIDFromBytes` of the placeholder.
+pub const UNAVAILABLE_UUID: &str = "b68a35a7-17ad-35b3-af2a-ae46edb4545a";
 
 pub type Row<'a> = SmallVec<[Cell<'a>; 32]>;
 
@@ -32,6 +36,15 @@ pub enum Format {
     /// Only the row, plus `__op`, `__ts_ms` and `__deleted`: what Debezium's `ExtractNewRecordState`
     /// gives with `add.fields=op,ts_ms` and `delete.tombstone.handling.mode=rewrite`.
     Flat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    #[default]
+    Json,
+    /// With the schemas in a schema registry, in the form that Confluent's readers understand.
+    Avro,
 }
 
 /// A log position, printed the way Postgres prints it.
@@ -87,6 +100,8 @@ pub struct Table {
     key: Vec<usize>,
     /// The three fixed parts of the `source` field.
     source: [Vec<u8>; 3],
+    /// Set when messages are written as Avro.
+    avro: Option<avro::Prepared>,
 }
 
 impl Table {
@@ -119,7 +134,19 @@ impl Table {
             key,
             columns,
             source,
+            avro: None,
         }
+    }
+
+    /// Writes messages as Avro from now on, with these schemas.
+    #[must_use]
+    pub fn with_avro(mut self, prepared: avro::Prepared) -> Self {
+        self.avro = Some(prepared);
+        self
+    }
+
+    pub fn key_columns(&self) -> impl Iterator<Item = (usize, &Column)> {
+        self.key.iter().filter_map(|i| Some((*i, self.columns.get(*i)?)))
     }
 
     #[must_use]
@@ -132,7 +159,7 @@ impl Table {
         self.columns.iter().zip(row).filter(|(c, _)| c.key.is_some()).map(|(_, cell)| *cell)
     }
 
-    fn error(&self, column: &Column, source: ValueError) -> EncodeError {
+    pub(crate) fn error(&self, column: &Column, source: ValueError) -> EncodeError {
         EncodeError { table: format!("{}.{}", self.schema, self.name), column: column.name.clone(), source }
     }
 }
@@ -155,7 +182,7 @@ pub enum Op {
 }
 
 impl Op {
-    fn letter(self) -> &'static [u8] {
+    pub(crate) fn letter(self) -> &'static [u8] {
         match self {
             Self::Create => b"c",
             Self::Update => b"u",
@@ -180,17 +207,40 @@ fn value(out: &mut Vec<u8>, kind: &Kind, cell: Cell<'_>) -> Result<(), ValueErro
     match cell {
         Cell::Null => out.extend_from_slice(b"null"),
         Cell::Text(text) => types::write(out, kind, text)?,
-        Cell::Unchanged => match kind {
-            Kind::Base64 => json::base64(out, UNAVAILABLE.as_bytes()),
-            Kind::Array(..) => {
-                out.push(b'[');
-                json::string(out, UNAVAILABLE);
-                out.push(b']');
-            }
-            _ => json::string(out, UNAVAILABLE),
-        },
+        Cell::Unchanged => unchanged(out, kind),
     }
     Ok(())
+}
+
+/// The placeholder in the form of the column's type where that is possible, the same as Debezium's.
+/// Debezium sends null for the other types, which looks like an erased value. We never do that in JSON.
+fn unchanged(out: &mut Vec<u8>, kind: &Kind) {
+    match kind {
+        Kind::Bytes | Kind::Base64 | Kind::Bits => json::base64(out, UNAVAILABLE.as_bytes()),
+        Kind::Hstore => json::string(out, &unavailable_object()),
+        Kind::Array(element, _) => {
+            out.push(b'[');
+            match **element {
+                Kind::Int | Kind::Date => {
+                    for (i, b) in UNAVAILABLE.bytes().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        json::int(out, b);
+                    }
+                }
+                Kind::Uuid => json::string(out, UNAVAILABLE_UUID),
+                Kind::Bytes | Kind::Base64 => json::base64(out, UNAVAILABLE.as_bytes()),
+                _ => json::string(out, UNAVAILABLE),
+            }
+            out.push(b']');
+        }
+        _ => json::string(out, UNAVAILABLE),
+    }
+}
+
+pub(crate) fn unavailable_object() -> String {
+    format!("{{\"{UNAVAILABLE}\":\"{UNAVAILABLE}\"}}")
 }
 
 /// Appends `"a":1,"b":2`, with no braces.
@@ -217,6 +267,10 @@ pub fn key(out: &mut Vec<u8>, table: &Table, row: &[Cell<'_>]) -> Result<bool, E
     if !table.has_key() {
         return Ok(false);
     }
+    if let Some(prepared) = &table.avro {
+        avro::key(out, table, prepared, row)?;
+        return Ok(true);
+    }
     out.push(b'{');
     fields(out, table, table.key.iter().filter_map(|i| Some((table.columns.get(*i)?, row.get(*i)?))))?;
     out.push(b'}');
@@ -234,20 +288,26 @@ pub fn message(
     origin: &Origin,
 ) -> Result<(), EncodeError> {
     out.clear();
+    if let Some(prepared) = &table.avro {
+        return avro::message(out, format, table, prepared, op, before, after, origin);
+    }
     match format {
         Format::Flat => {
             out.push(b'{');
             let row = after.or(before).unwrap_or_default();
             fields(out, table, table.columns.iter().zip(row))?;
-            out.extend_from_slice(if row.is_empty() { b"\"__op\":\"" } else { b",\"__op\":\"" });
+            if !row.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(if op == Op::Delete {
+                b"\"__deleted\":\"true\",\"__op\":\"".as_slice()
+            } else {
+                b"\"__deleted\":\"false\",\"__op\":\""
+            });
             out.extend_from_slice(op.letter());
             out.extend_from_slice(b"\",\"__ts_ms\":");
-            json::int(out, origin.now_us / 1000);
-            out.extend_from_slice(if op == Op::Delete {
-                b",\"__deleted\":\"true\"}".as_slice()
-            } else {
-                b",\"__deleted\":\"false\"}"
-            });
+            json::int(out, origin.now_us.div_euclid(1000));
+            out.push(b'}');
         }
         Format::Debezium => {
             for (label, row) in [(b"{\"before\":".as_slice(), before), (b",\"after\":", after)] {

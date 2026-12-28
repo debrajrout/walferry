@@ -8,7 +8,7 @@ services:
     cpuset: "2-5"
     environment: { POSTGRES_PASSWORD: lab }
     command: >
-      postgres -c wal_level=logical -c max_replication_slots=32 -c max_wal_senders=32
+      postgres -c wal_level=logical -c max_replication_slots=40 -c max_wal_senders=40
       -c shared_buffers=512MB -c max_wal_size=8GB -c max_connections=200
     ports: ["127.0.0.1:15432:5432"]
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 60 }
@@ -48,8 +48,16 @@ services:
     volumes: ["./run/deltaforge:/cfg:ro", "state:/state"]
   walferry:
     profiles: [walferry]
-    image: walferry:dev
+    image: ${WALFERRY_IMAGE:-walferry:dev}
     cpuset: "0-1"
     volumes: ["./run/walferry.toml:/etc/walferry.toml:ro"]
     ports: ["127.0.0.1:18083:8083"]
+  registry:
+    profiles: [registry]
+    image: confluentinc/cp-schema-registry:8.3.0
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    healthcheck: { test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8081"], interval: 1s, retries: 60 }
 volumes: { state: {} }

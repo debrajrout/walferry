@@ -24,9 +24,11 @@ Postgres --WAL--> [reader] -> [decoder] -> [encoder] -> [Kafka producer] --> Kaf
   `read_committed`. `at_least_once` has no transactions, so a crash can repeat the newest changes.
 - **Backfill** reads chunks by primary key while streaming continues, and can resume.
   It writes nothing to the source.
-- **Memory** has a fixed limit per pipeline (`buffer_mb`, or the largest allowed message if that is more: 65 MB by default). walferry does not write large
+- **Memory** for waiting messages has a fixed limit per pipeline: in bytes (`buffer_mb`, or the largest allowed message
+  if that is more: 65 MB by default) and in number (1,024 for each MB of `buffer_mb`). walferry does not write large
   transactions to disk. Postgres sends a transaction only after it commits, so walferry streams it through
-  a fixed buffer. Two million rows in one transaction passed in a 256 MB container.
+  a fixed buffer. Two million rows in one transaction passed in a 128 MB container,
+  while Kafka was slowed down.
 - **A lost slot or an unreadable value stops the pipeline** with a clear error. Nothing is skipped silently.
   An unknown type is written as the text Postgres prints for it. It does not stop the pipeline.
 
@@ -36,9 +38,9 @@ Postgres --WAL--> [reader] -> [decoder] -> [encoder] -> [Kafka producer] --> Kaf
 |---|---|---|---|
 | 0. Baseline | Measure Debezium and DeltaForge on the same load | Is a new tool still worth building? | Done |
 | 1. Checker | Compare Postgres with Kafka row by row | It finds a known data-loss bug in an old Debezium, and passes the fixed version | Done |
-| 2. Streaming | Reader, decoder, position, Kafka, types | 1,000+ random kills: nothing lost or wrong | Code done; the 1,000-stop gate is running |
+| 2. Streaming | Reader, decoder, position, Kafka, types | 1,000+ random kills: nothing lost or wrong | Code done; the full 1,000-stop gate has not passed yet |
 | 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests | Done, except re-reading large values |
-| 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields | Done for JSON (no Avro) |
+| 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields | Done for JSON and Avro |
 | 5. Hardening | Failover, slot loss, broker outage, 7-day run, fuzzing | No open data bug | Partly |
 | 6. Release | Docs, repeatable benchmark, signed images | v0.1 | Not started |
 

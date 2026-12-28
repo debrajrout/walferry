@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/debrajrout/walferry/security/advisories/new
+    about: Send sensitive findings privately.
+  - name: Ask a question or share an idea
+    url: https://github.com/debrajrout/walferry/discussions
+    about: Get community help, compare setups or show how you use walferry.
+  - name: Configuration reference
+    url: https://github.com/debrajrout/walferry/blob/main/docs/CONFIG.md
+    about: Check the meaning of each setting before you report a problem.

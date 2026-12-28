@@ -52,8 +52,13 @@ pub fn int(out: &mut Vec<u8>, n: impl itoa::Integer) {
 }
 
 pub fn base64(out: &mut Vec<u8>, bytes: &[u8]) {
-    use base64::Engine as _;
     out.push(b'"');
+    base64_text(out, bytes);
+    out.push(b'"');
+}
+
+pub fn base64_text(out: &mut Vec<u8>, bytes: &[u8]) {
+    use base64::Engine as _;
     let start = out.len();
     out.resize(start + bytes.len().div_ceil(3) * 4, 0);
     // The space is exactly right, so this cannot fail; an empty tail would only mean no bytes.
@@ -62,7 +67,6 @@ pub fn base64(out: &mut Vec<u8>, bytes: &[u8]) {
         .and_then(|space| base64::engine::general_purpose::STANDARD.encode_slice(bytes, space).ok())
         .unwrap_or(0);
     out.truncate(start + written);
-    out.push(b'"');
 }
 
 #[cfg(test)]

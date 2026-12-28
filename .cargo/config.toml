@@ -1,0 +1,4 @@
+[env]
+# Settings of the memory manager, fixed at build time. Rows are made on one thread and freed on another, so with
+# the defaults (4 pools per core, unused memory kept for 10 s) memory grew to 4 times the buffer behind a slow Kafka.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4,dirty_decay_ms:500,muzzy_decay_ms:0,tcache_max:4096"

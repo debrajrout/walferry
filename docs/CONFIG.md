@@ -48,11 +48,40 @@ decimals = "precise"
 - `partitions`, default `1`: partitions for topics that walferry creates.
 - `replication`, default `1`: replication factor for topics that walferry creates.
 - `options`, default `{}`: extra settings for the Kafka client, passed as they are, for example `"client.id"`.
+  walferry sets some defaults here too, which you may change (see below).
 - `options_env`, default `{}`: like `options`, but each value is the name of an environment variable to read.
 
 walferry refuses to start if you set one of these in `options` or `options_env`, because it depends on them:
 `acks`, `request.required.acks`, `enable.idempotence`, `transactional.id`, `bootstrap.servers`,
 `partitioner` and `delivery.report.only.error`.
+
+walferry's own defaults for the Kafka client, which you can change in `options`:
+
+- `compression.type = "zstd"`, with `compression.level = "1"` unless you set a level. This needs Kafka 2.1 or
+  newer, in the brokers and in the readers. For older ones, use `"lz4"`.
+- `linger.ms = "5"`: how long the client waits to fill a batch.
+- `batch.size = "1000000"`: the largest batch, in bytes.
+- `message.max.bytes = "67108864"`: the largest message, 64 MB.
+
+Example: `options = { "compression.type" = "lz4" }` switches to lz4 and keeps the other defaults.
+
+## `[schema_registry]` (only for `encoding = "avro"`)
+
+Needed only when a pipeline has `encoding = "avro"`. Write it after `[kafka]`. There is one per file.
+
+- `url`, no default: the registry's address. It starts with `http://` or `https://`.
+- `user`, optional: the user name for HTTP basic login. If you set it, give exactly one of `password`,
+  `password_env` or `password_file`, the same as for Postgres.
+- `ca_file`, optional: a PEM file with the certificates to trust. Without it, walferry trusts the public
+  certificate authorities.
+- `register`, default `true`: when `false`, walferry only uses schemas that already exist in the registry.
+  If one is missing, the error shows it, and the pipeline tries again until someone adds it.
+
+Subjects are named `<topic>-key` and `<topic>-value`.
+
+If the registry refuses a change as incompatible, the pipeline keeps retrying and `/readyz` returns 503.
+Once the subject's compatibility setting allows the change, walferry goes on by itself. While the registry
+is away, tables that were already seen keep working.
 
 ## `[[pipeline]]` (one or more, required)
 
@@ -70,6 +99,8 @@ Each pipeline copies one Postgres database to Kafka. One process can run several
   - `"debezium"`: `before`, `after`, `source`, `op` and the time fields, as Debezium writes them.
   - `"flat"`: only the row, plus `__op`, `__ts_ms` and `__deleted`. This matches Debezium's unwrap transform
     with `add.fields=op,ts_ms` and `delete.tombstone.handling.mode=rewrite`.
+- `encoding`, default `"json"`: `"json"` for Debezium's JSON, or `"avro"` in Confluent's wire format. Avro needs
+  a `[schema_registry]` section. See the Avro section below.
 - `delivery`, default `"exactly_once"`: `"exactly_once"` or `"at_least_once"`. See the README.
 - `backfill`, default `"initial"`: `"initial"` copies the existing rows of each table that was not copied yet.
   `"never"` streams new changes only.
@@ -79,6 +110,7 @@ Each pipeline copies one Postgres database to Kafka. One process can run several
   work for Kafka.
 - `buffer_mb`, default `32`: the memory for messages that wait for Kafka. Between 1 and 2048. It is never less than the largest
   allowed message plus 1 MB. That is 65 MB unless you lower `message.max.bytes` (64 MB) in `[kafka] options`.
+  At most 1,024 messages wait for each MB set here, because each message also needs some memory of its own.
 - `types`: how values are written. See below.
 
 ### `postgres` (inside each pipeline, required)
@@ -108,12 +140,39 @@ Each pipeline copies one Postgres database to Kafka. One process can run several
   - `"adaptive"`: milliseconds or microseconds, depending on the column's precision.
   - `"adaptive_time_microseconds"`: like `adaptive`, but `time` columns are always microseconds.
   - `"connect"`: always milliseconds, so microseconds are dropped.
-- `binary`, default `"base64"`: `bytea` values as base64. Or `"hex"`.
+- `binary`, default `"bytes"`: `bytea` values as real bytes in Avro, and as base64 text in JSON
+  (JSON has no bytes). Or `"base64"`: base64 text in both. Or `"hex"`: hex text in both.
 - `intervals`, default `"numeric"`: microseconds, with a month counted as 30.4375 days. Or `"string"`, the
   ISO 8601 form such as `P1Y2M3DT4H5M6S`.
 
 walferry's default for `decimals` is `"string"`. Debezium's default is `"precise"`. To match Debezium's
 output, set `decimals = "precise"`.
+
+## Avro
+
+With `encoding = "avro"`, the schemas are the same as Debezium's with Confluent's Avro converter. Two things
+differ on purpose:
+
+- Only the columns of the key are declared never-null. A delete then needs no invented values, and adding or
+  dropping columns stays compatible.
+- Defaults from Postgres are not in the schema. Many readers, and Debezium itself, put the default in place of
+  a real null.
+
+Names: characters other than `A-Z`, `a-z`, `0-9` and `_` become `_`. A name that starts with a digit gets `_`
+in front. For example, `order-id` becomes `order_id`, and `2nd` becomes `_2nd`. If two columns end up with the
+same name, the pipeline stops with a message. Rename one column, or leave one out of the publication.
+
+Arrays inside arrays are flattened in Avro. JSON keeps them nested.
+
+## Large unchanged values
+
+When an update does not change a large value, Postgres does not send it. With `REPLICA IDENTITY FULL`,
+walferry fills the value in from the old row. Otherwise it sends the placeholder text
+`__debezium_unavailable_value`, as Debezium does.
+
+In Avro, some types cannot hold that placeholder. Arrays of floats, booleans or timestamps, precise numerics
+and polygons are then sent as null. walferry counts them in the metric `walferry_values_as_null_total` and
+logs them.
 
 ## Command line
 

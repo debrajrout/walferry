@@ -50,7 +50,13 @@ async fn run(config: Config) -> Result<()> {
     for p in config.pipelines {
         let status = Arc::new(Status::new(&p.name));
         statuses.push(Arc::clone(&status));
-        pipelines.spawn(pipeline::supervise(config.kafka.clone(), p, status, stopping.clone()));
+        pipelines.spawn(pipeline::supervise(
+            config.kafka.clone(),
+            config.schema_registry.clone(),
+            p,
+            status,
+            stopping.clone(),
+        ));
     }
     let listener = tokio::net::TcpListener::bind(&config.http.listen)
         .await

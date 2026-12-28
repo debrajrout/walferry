@@ -21,23 +21,25 @@ futures-util = { version = "0.3", default-features = false }
 itoa = "1"
 memchr = "2"
 pgwire-replication = { version = "0.6", default-features = false, features = ["tls-rustls", "scram"] }
-rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio", "tracing"] }
+rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio", "tracing", "zstd"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
 thiserror = "2"
-tikv-jemallocator = "0.8"
+# `unprefixed`: the Kafka library, which is C, uses it too. `background_threads`: idle memory goes back to the system.
+tikv-jemallocator = { version = "0.8", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
-webpki-roots = "1"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+webpki-roots = "1"
 
 [dev-dependencies]
-
+apache-avro = "0.23"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]

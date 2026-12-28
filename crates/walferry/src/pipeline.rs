@@ -21,11 +21,13 @@ use pgwire_replication::{ReplicationClient, ReplicationEvent};
 use tokio::sync::watch;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use crate::config::{Backfill, Kafka, Pipeline};
-use crate::event::{self, Column, Format, Lsn, Op, Origin, Row, Table};
+use crate::avro;
+use crate::config::{Backfill, Kafka, Pipeline, SchemaRegistry};
+use crate::event::{self, Column, Encoding, Format, Lsn, Op, Origin, Row, Table};
 use crate::kafka::Sink;
 use crate::pg::{self, Published, Snapshot};
 use crate::pgoutput::{self, Cell, Message, Old, Relation};
+use crate::registry::Registry;
 use crate::state::{Copy, State};
 use crate::status::{Phase, Status};
 use crate::types::{self, Catalog};
@@ -70,6 +72,7 @@ async fn stopped(shutdown: &mut watch::Receiver<bool>) {
 /// Runs a pipeline until `shutdown`, starting it again after failures.
 pub async fn supervise(
     kafka: Kafka,
+    registry: Option<SchemaRegistry>,
     cfg: Pipeline,
     status: Arc<Status>,
     mut shutdown: watch::Receiver<bool>,
@@ -80,9 +83,11 @@ pub async fn supervise(
         status.set(Phase::Starting, None);
         // A separate task, so that even a panic only ends this run and not the program.
         let run = {
-            let (kafka, cfg, status, shutdown) =
-                (kafka.clone(), cfg.clone(), Arc::clone(&status), shutdown.clone());
-            tokio::spawn(async move { Box::pin(run(&kafka, &cfg, &status, shutdown)).await })
+            let (kafka, registry, cfg, status, shutdown) =
+                (kafka.clone(), registry.clone(), cfg.clone(), Arc::clone(&status), shutdown.clone());
+            tokio::spawn(
+                async move { Box::pin(run(&kafka, registry.as_ref(), &cfg, &status, shutdown)).await },
+            )
         };
         let error = match run.await {
             Ok(Ok(())) => return,
@@ -144,6 +149,8 @@ struct Engine<'a> {
     status: &'a Status,
     pg: Client,
     sink: Sink,
+    /// Only for Avro.
+    registry: Option<Registry>,
     stream: ReplicationClient,
     state: State,
     catalog: Catalog,
@@ -169,7 +176,14 @@ struct Engine<'a> {
     value: Vec<u8>,
 }
 
-async fn run(kafka: &Kafka, cfg: &Pipeline, status: &Status, shutdown: watch::Receiver<bool>) -> Result<()> {
+async fn run(
+    kafka: &Kafka,
+    registry: Option<&SchemaRegistry>,
+    cfg: &Pipeline,
+    status: &Status,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let registry = registry.filter(|_| cfg.encoding == Encoding::Avro).map(Registry::new).transpose()?;
     let pg = pg::connect(&cfg.postgres).await?;
     let server = pg::server(&pg).await?;
     ensure!(pg::lock(&pg, &cfg.slot).await?, "another walferry is running this pipeline");
@@ -198,6 +212,7 @@ async fn run(kafka: &Kafka, cfg: &Pipeline, status: &Status, shutdown: watch::Re
         unseen: pg::waiting_for_replica(&pg).await?,
         pg,
         sink,
+        registry,
         stream,
         catalog: Catalog::new(),
         tables: HashMap::new(),
@@ -434,7 +449,7 @@ impl Engine<'_> {
             tracing::warn!(
                 pipeline = self.cfg.name,
                 nulls,
-                "NaN or infinity in a numeric column was sent as null; use decimals = \"string\" to keep it"
+                "values that this format cannot hold were sent as null: NaN or infinity in a numeric column (decimals = \"string\" keeps them), or in Avro a large unchanged value of some types (REPLICA IDENTITY FULL keeps them)"
             );
             self.status.values_as_null.fetch_add(nulls, Relaxed);
         }
@@ -645,21 +660,46 @@ impl Engine<'_> {
         // The stream marks the key's columns but not their order. With a full replica identity it marks
         // every column, so the real key must be asked for.
         let asked = matches!(r.replica_identity, b'f' | b'n');
-        let columns = r.columns.iter().map(|c| {
-            let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
-            let place = places.get(&c.name).copied();
-            let key = if asked { place } else { c.identity.then(|| place.unwrap_or(i32::MAX)) };
-            Column::new(&c.name, kind, key)
-        });
-        let table = Table::new(
-            &r.schema,
-            &r.name,
-            &self.cfg.topic_prefix,
-            &self.cfg.postgres.database,
-            columns.collect(),
-        );
+        let columns: Vec<_> = r
+            .columns
+            .iter()
+            .map(|c| {
+                let place = places.get(&c.name).copied();
+                let key = if asked { place } else { c.identity.then(|| place.unwrap_or(i32::MAX)) };
+                (c.name.as_ref(), c.type_oid, c.type_modifier, key)
+            })
+            .collect();
+        Ok(Some(Arc::new(self.prepare(&r.schema, &r.name, &columns).await?)))
+    }
+
+    /// Gets a table ready to be written: its topic, and for Avro its schemas.
+    /// A column is its name, type, type modifier and place in the key.
+    async fn prepare(
+        &mut self,
+        schema: &str,
+        name: &str,
+        columns: &[(&str, u32, i32, Option<i32>)],
+    ) -> Result<Table> {
+        let (prefix, database) = (&self.cfg.topic_prefix, &self.cfg.postgres.database);
+        let of = |(name, oid, modifier, key): &(&str, u32, i32, Option<i32>)| {
+            Column::new(name, types::resolve(*oid, *modifier, &self.catalog, self.cfg.types), *key)
+        };
+        let table = Table::new(schema, name, prefix, database, columns.iter().map(of).collect());
         self.sink.ensure_topic(&table.topic).await?;
-        Ok(Some(Arc::new(table)))
+        let Some(registry) = &mut self.registry else { return Ok(table) };
+        let types: Vec<_> = columns
+            .iter()
+            .map(|(_, oid, modifier, _)| avro::column_type(*oid, *modifier, &self.catalog, self.cfg.types))
+            .collect();
+        let (key, value) =
+            avro::schemas(&table, &types, prefix, self.cfg.format).map_err(|e| anyhow!("{e}"))?;
+        let key = match key {
+            Some(key) => Some(registry.id(&format!("{}-key", table.topic), &key).await?),
+            None => None,
+        };
+        let value = registry.id(&format!("{}-value", table.topic), &value).await?;
+        let prepared = avro::Prepared::new(&table, prefix, database, key, value);
+        Ok(table.with_avro(prepared))
     }
 
     fn has_copy_work(&self) -> bool {
@@ -770,20 +810,9 @@ impl Engine<'_> {
             conditions.join(" and "),
         );
         let key_places: Vec<usize> = key.iter().map(|(_, i, _)| *i).collect();
-        let plan = Table::new(
-            &table.schema,
-            &table.name,
-            &self.cfg.topic_prefix,
-            &self.cfg.postgres.database,
-            columns
-                .iter()
-                .map(|c| {
-                    let kind = types::resolve(c.type_oid, c.type_modifier, &self.catalog, self.cfg.types);
-                    Column::new(&c.name, kind, c.key_position)
-                })
-                .collect(),
-        );
-        self.sink.ensure_topic(&plan.topic).await?;
+        let described: Vec<_> =
+            columns.iter().map(|c| (c.name.as_str(), c.type_oid, c.type_modifier, c.key_position)).collect();
+        let plan = self.prepare(&table.schema, &table.name, &described).await?;
 
         let now = now_us();
         let origin = Origin {

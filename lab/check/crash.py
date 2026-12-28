@@ -9,6 +9,7 @@ import argparse, json, os, pathlib, random, subprocess, sys, threading, time, ur
 from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 from compare import compare, compare_tables, final_state
+import wire
 from history import Change, parse
 from values import from_debezium, from_postgres
 
@@ -64,7 +65,8 @@ class Topic:
         self.c = Consumer({"bootstrap.servers": BROKER, "group.id": "check", "log_level": 0})
 
     def end(self):
-        for _ in range(30):  # Kafka may be down on purpose
+        deadline = time.time() + 150
+        while time.time() < deadline:  # Kafka may be down on purpose
             try:
                 return self.c.get_watermark_offsets(self.tp, timeout=5)[1]
             except KafkaException:
@@ -85,7 +87,7 @@ class Topic:
                 if m is None or m.error():
                     raise RuntimeError(f"cannot read the topic: {m and m.error()}")
                 if m.value():  # None is a tombstone
-                    out.append(json.loads(m.value()))
+                    out.append(wire.decode(m.value())[0])
 
 
 def truth(types):
@@ -242,6 +244,7 @@ def main():
     a.add_argument("--stops", type=int, default=4)
     a.add_argument("--how", choices=["kill", "stop", "both", "restart"], default="both")
     a.add_argument("--servers", action="store_true", help="also crash Postgres and Kafka now and then")
+    a.add_argument("--avro", action="store_true", help="for walferry: Avro messages, with a schema registry")
     a.add_argument("--cpus", default=None, help="for walferry; slow means more kills land in the middle of something")
     a.add_argument("--seed", type=int, default=None)
     a = a.parse_args()
@@ -251,7 +254,8 @@ def main():
     ours = a.tool == "walferry"
     env = {"DEBEZIUM_VERSION": a.version, "WALFERRY_IMAGE": os.environ.get("WALFERRY_IMAGE", "walferry:dev"),
            "WALFERRY_CPUS": a.cpus or {"copy": "0.1", "mix": "2", "fill": "0.2"}[a.scenario],
-           "KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT)}
+           "KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT), "REGISTRY_PORT": str(wire.REGISTRY_PORT),
+           "WALFERRY_CONFIG": "avro.toml" if a.avro else "walferry.toml"}
     tool = Walferry() if ours else Debezium(a.version)
     dc = lambda *args: sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args, env=env)
     began = time.time()
@@ -260,6 +264,8 @@ def main():
         if not ours:
             dc("build", "-q", tool.service)
         dc("up", "-d", "--wait", "postgres", "kafka")
+        if a.avro:
+            dc("up", "-d", "registry")
         dc("up", "--no-start", "--no-build", tool.service)
         psql(SCHEMA + "select pg_create_logical_replication_slot('referee', 'test_decoding');")
         admin = AdminClient({"bootstrap.servers": BROKER, "log_level": 0})
@@ -339,9 +345,13 @@ def main():
             if a.stops and "kill" in stopped and not (busy if copied else res["repeated"]):
                 raise RuntimeError(f"the test is not valid: no kill interrupted anything: {res}")
         ways = {w: stopped.count(w) for w in dict.fromkeys(stopped)}
-        res = {"tool": tool.name, "scenario": a.scenario, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
+        res = {"tool": tool.name, "scenario": a.scenario, "avro": a.avro, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
     except Exception:
-        print(sh("docker", "logs", "--tail", "25", f"{PROJECT}-{tool.service}-1", check=False)[-5000:], file=sys.stderr)
+        for name in (tool.service, "kafka", "postgres"):
+            box = f"{PROJECT}-{name}-1"
+            state = sh("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} since={{.State.StartedAt}}", box, check=False)
+            p = subprocess.run(["docker", "logs", "--tail", "40", box], capture_output=True, text=True)
+            print(f"== {name}: {state}", (p.stdout + p.stderr)[-5000:], file=sys.stderr)
         raise
     finally:
         dc("down", "-v", "--remove-orphans")

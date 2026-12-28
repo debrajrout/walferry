@@ -342,7 +342,8 @@ pub async fn load_types(
              )
              select t.oid, t.typname::text, n.nspname::text, t.typbasetype, t.typtypmod,
                     case when t.typcategory = 'A' then t.typelem else 0 end,
-                    ascii(coalesce((select e.typdelim from pg_type e where e.oid = t.typelem), ','))
+                    ascii(coalesce((select e.typdelim from pg_type e where e.oid = t.typelem), ',')),
+                    array(select enumlabel::text from pg_enum where enumtypid = t.oid order by enumsortorder)
              from t join pg_namespace n on n.oid = t.typnamespace",
             &[&missing],
         )
@@ -357,6 +358,7 @@ pub async fn load_types(
                 schema: r.get(2),
                 base: (base != 0).then(|| (base, r.get(4))),
                 element: (element != 0 && base == 0).then_some((element, delimiter)),
+                labels: r.get(7),
             },
         );
     }

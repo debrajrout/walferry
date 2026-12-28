@@ -44,7 +44,8 @@ The `run/` folder is git-ignored.
 
 ## Results
 
-One run per cell, on one Apple-silicon laptop, with the tool limited to 2 cores.
+One Apple-silicon laptop, with the tool limited to 2 cores. walferry `exactly_once` is the middle of 3 runs for 1
+pipeline and the average of 2 runs for 8 pipelines, with the highest memory and delay seen. All other rows are one run.
 Each number below passed the check: 0 lost, 0 repeated, 0 out of order.
 
 Columns:
@@ -53,14 +54,15 @@ Columns:
 - peak memory MB: highest memory used by the tool's container, page cache not counted.
 - p99 delay ms: the delay that 99 out of 100 rows stayed under (lower is better).
 
-**One run per cell on a laptop. Differences of 10-20% mean nothing here.**
+**This is a laptop: the same setting gave 309,000 rows/s in one run and 386,000 in another. Differences below
+about 30% mean nothing here.**
 
 ### 1 pipeline, 200-byte rows (`narrow:1`)
 
 | Tool | rows/s | peak memory MB | p99 delay ms |
 |---|---:|---:|---:|
-| walferry, exactly_once | 388,954 | 45 | 41 |
-| walferry, at_least_once | 379,363 | 46 | 29 |
+| walferry, exactly_once | 309,023 | 44 | 39 |
+| walferry, at_least_once (older build) | 379,363 | 46 | 29 |
 | DeltaForge 0.1.0-rc.1 | 227,531 | 189 | 68 |
 | Debezium 3.8.0, heap 512m | 81,659 | 667 | 878 |
 | Debezium 3.8.0, heap 1g | 87,781 | 1,192 | 913 |
@@ -71,7 +73,7 @@ Columns:
 
 | Tool | rows/s | peak memory MB | p99 delay ms |
 |---|---:|---:|---:|
-| walferry, exactly_once | 470,588 | 95 | 44 |
+| walferry, exactly_once | 497,310 | 116 | 74 |
 | DeltaForge 0.1.0-rc.1 | 439,367 | 165 | 46 |
 | Debezium 3.8.0, heap 512m | failed | | |
 | Debezium 3.8.0, heap 1g | 67,083 | 1,213 | 950 |
@@ -84,7 +86,7 @@ With heap 512m, Debezium ran out of memory. The process stayed up, but its pipel
 
 | Tool | rows/s | peak memory MB | p99 delay ms |
 |---|---:|---:|---:|
-| walferry, exactly_once | 31,652 | 145 | 51 |
+| walferry, exactly_once | 30,027 | 182 | 68 |
 | DeltaForge 0.1.0-rc.1 | 36,782 | 210 | 46 |
 | Debezium 3.8.0, heap 512m | did not finish in 240 s | | |
 | Debezium 3.8.0, heap 1g | did not finish in 240 s | | |
@@ -92,6 +94,34 @@ With heap 512m, Debezium ran out of memory. The process stayed up, but its pipel
 | Debezium 3.8.0, heap 2g | 7,828 | 2,246 | 932 |
 
 The cause of the three unfinished Debezium runs was not checked.
+
+## Size and CPU per format (`compress.py`)
+
+`compress.py` runs every format and compression setting on the same backlog of realistic shop rows: names,
+addresses, states, prices, times, a uuid and a small JSON document. Each setting runs three rounds, and the
+table shows the median.
+
+```sh
+cd lab/baseline && python compress.py            # default 600,000 rows; results in run/compress.jsonl
+```
+
+Results on one laptop, 600,000 rows:
+
+| Format and compression | Bytes stored in Kafka per row | CPU microseconds per row (walferry) |
+|---|---:|---:|
+| JSON, none | 802 | 3.66 |
+| JSON, lz4 | 148 | 3.63 |
+| JSON, zstd level 1 (walferry's default) | 81 | 3.73 |
+| JSON, zstd level 3 | 84 | 3.98 |
+| Avro, none | 362 | 3.48 |
+| Avro, lz4 | 123 | 3.55 |
+| Avro, zstd level 1 | 84 | 3.72 |
+| Avro, zstd level 3 | 81 | 3.92 |
+
+Speed was 248,000 to 256,000 rows per second for all of them, so compression was not what limited it.
+
+This test catches up a backlog in large batches. With few rows per second, the batches are small and
+compress less, so the stored sizes will be bigger.
 
 ## Notes
 

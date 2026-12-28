@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::event::Format;
+use crate::event::{Encoding, Format};
 use crate::types::TypeOptions;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub http: Http,
     pub kafka: Kafka,
+    #[serde(default)]
+    pub schema_registry: Option<SchemaRegistry>,
     #[serde(rename = "pipeline")]
     pub pipelines: Vec<Pipeline>,
 }
@@ -52,6 +54,54 @@ pub struct Kafka {
     pub options_env: BTreeMap<String, String>,
 }
 
+/// Where Avro schemas are kept.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaRegistry {
+    pub url: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    password_env: Option<String>,
+    #[serde(default)]
+    password_file: Option<PathBuf>,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// If false, only use schemas that someone registered before.
+    #[serde(default = "yes")]
+    pub register: bool,
+}
+
+/// Never prints the password.
+impl std::fmt::Debug for SchemaRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (user {:?})", self.url, self.user)
+    }
+}
+
+impl SchemaRegistry {
+    pub fn password(&self) -> Result<String> {
+        secret(self.password.as_ref(), self.password_env.as_ref(), self.password_file.as_ref())
+    }
+}
+
+/// Exactly one of three ways to give a password.
+fn secret(text: Option<&String>, env: Option<&String>, file: Option<&PathBuf>) -> Result<String> {
+    match (text, env, file) {
+        (Some(p), None, None) => Ok(p.clone()),
+        (None, Some(name), None) => {
+            std::env::var(name).with_context(|| format!("environment variable {name}"))
+        }
+        (None, None, Some(path)) => Ok(std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()),
+        _ => bail!("set exactly one of password, password_env and password_file"),
+    }
+}
+
 fn state_topic() -> String {
     "walferry.state".into()
 }
@@ -74,6 +124,8 @@ pub struct Pipeline {
     pub topic_prefix: String,
     #[serde(default)]
     pub format: Format,
+    #[serde(default)]
+    pub encoding: Encoding,
     #[serde(default)]
     pub types: TypeOptions,
     #[serde(default)]
@@ -169,17 +221,7 @@ pub enum Tls {
 
 impl Postgres {
     pub fn password(&self) -> Result<String> {
-        match (&self.password, &self.password_env, &self.password_file) {
-            (Some(p), None, None) => Ok(p.clone()),
-            (None, Some(name), None) => {
-                std::env::var(name).with_context(|| format!("environment variable {name}"))
-            }
-            (None, None, Some(path)) => Ok(std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned()),
-            _ => bail!("set exactly one of password, password_env and password_file"),
-        }
+        secret(self.password.as_ref(), self.password_env.as_ref(), self.password_file.as_ref())
     }
 }
 
@@ -221,6 +263,15 @@ impl Config {
                 );
             }
             ensure!((1..=2048).contains(&p.buffer_mb), "{}: buffer_mb is between 1 and 2048", p.name);
+        }
+        if config.pipelines.iter().any(|p| p.encoding == Encoding::Avro) {
+            let Some(registry) = &config.schema_registry else {
+                bail!("encoding = \"avro\" needs a [schema_registry] with a url")
+            };
+            ensure!(
+                registry.url.starts_with("http://") || registry.url.starts_with("https://"),
+                "schema_registry: the url starts with http:// or https://"
+            );
         }
         for key in config.kafka.options.keys().chain(config.kafka.options_env.keys()) {
             // Changing these would break a promise the rest of the program relies on.
@@ -268,6 +319,17 @@ mod tests {
     }
 
     #[test]
+    fn avro() {
+        let text = GOOD.replace("slot =", "encoding = \"avro\"\nslot =")
+            + "\n[schema_registry]\nurl = \"https://r\"\nuser = \"u\"\npassword = \"secret-word\"";
+        let c = Config::parse(&text).unwrap();
+        let registry = c.schema_registry.as_ref().unwrap();
+        assert!(registry.register);
+        assert_eq!(registry.password().unwrap(), "secret-word");
+        assert!(!format!("{c:?}").contains("secret-word"), "a password must never reach the log");
+    }
+
+    #[test]
     fn mistakes_are_refused() {
         let second = &GOOD[GOOD.find("[[pipeline]]").unwrap()..];
         for (what, text) in [
@@ -277,6 +339,8 @@ mod tests {
             ("same topics twice", format!("{GOOD}{}", second.replace("name = \"shop\"", "name = \"b\""))),
             ("bad slot", GOOD.replace("slot = \"shop\"", "slot = \"Shop-1\"")),
             ("bad table", GOOD.replace("slot =", "tables = [\"orders\"]\nslot =")),
+            ("avro without a registry", GOOD.replace("slot =", "encoding = \"avro\"\nslot =")),
+            ("typo in the registry", format!("{GOOD}\n[schema_registry]\nurl = \"http://r\"\nusr = \"x\"")),
             ("unsafe option", GOOD.replace("[[pipeline]]", "options = { acks = \"1\" }\n[[pipeline]]")),
         ] {
             assert!(Config::parse(&text).is_err(), "{what}");
