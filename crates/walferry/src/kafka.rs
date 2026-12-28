@@ -17,6 +17,8 @@ use rdkafka::{Offset, TopicPartitionList};
 use crate::config::{Delivery, Kafka, Pipeline};
 
 const STATE_KEY: &str = "state";
+/// Kafka's own default is 1 MB, which a single wide row can pass.
+const MAX_MESSAGE_BYTES: &str = "67108864";
 
 /// Remembers the first message Kafka refused. librdkafka only reports failures to us.
 #[derive(Default)]
@@ -84,6 +86,7 @@ pub struct Sink {
     transactional: bool,
     open: bool,
     known_topics: HashSet<String>,
+    max_message: String,
 }
 
 impl Sink {
@@ -92,15 +95,24 @@ impl Sink {
         let transactional = pipeline.delivery == Delivery::ExactlyOnce;
         let mut c = ClientConfig::new();
         // Defaults that the user may change.
-        c.set("compression.type", "lz4").set("linger.ms", "5").set("batch.size", "1000000");
+        c.set("compression.type", "lz4")
+            .set("linger.ms", "5")
+            .set("batch.size", "1000000")
+            .set("message.max.bytes", MAX_MESSAGE_BYTES);
         for (key, value) in client(kafka)?.config_map() {
             c.set(key, value);
         }
+        let max_message = c.get("message.max.bytes").unwrap_or(MAX_MESSAGE_BYTES).to_owned();
+        let max_message_kb = max_message.parse::<u32>().context("message.max.bytes")? / 1024;
         c.set("acks", "all")
             .set("enable.idempotence", "true")
             // The same choice of partition as Kafka's Java clients.
             .set("partitioner", "murmur2_random")
-            .set("queue.buffering.max.kbytes", (pipeline.buffer_mb * 1024).to_string())
+            // A message larger than the whole buffer would wait for ever.
+            .set(
+                "queue.buffering.max.kbytes",
+                (pipeline.buffer_mb * 1024).max(max_message_kb + 1024).to_string(),
+            )
             .set("queue.buffering.max.messages", "1000000")
             .set("delivery.report.only.error", "true");
         if transactional {
@@ -117,6 +129,7 @@ impl Sink {
             transactional,
             open: false,
             known_topics: HashSet::new(),
+            max_message,
         };
         if transactional {
             let p = sink.producer.clone();
@@ -153,7 +166,7 @@ impl Sink {
     /// Creates a topic for rows if it is not there yet.
     pub async fn ensure_topic(&mut self, topic: &str) -> Result<()> {
         if !self.known_topics.contains(topic) {
-            self.create(topic, self.kafka.partitions, &[]).await?;
+            self.create(topic, self.kafka.partitions, &[("max.message.bytes", &self.max_message)]).await?;
             self.known_topics.insert(topic.to_owned());
         }
         Ok(())

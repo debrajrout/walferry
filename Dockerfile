@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 FROM rust:1-trixie AS build
 WORKDIR /src
 # The exact version comes from this file, whatever the base image holds.

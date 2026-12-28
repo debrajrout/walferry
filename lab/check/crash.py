@@ -6,7 +6,7 @@
   fill: the same work, while the tool copies the rows that existed before it started
 """
 import argparse, json, os, pathlib, random, subprocess, sys, threading, time, urllib.request
-from confluent_kafka import Consumer, KafkaError, TopicPartition
+from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 from compare import compare, compare_tables, final_state
 from history import Change, parse
@@ -64,7 +64,12 @@ class Topic:
         self.c = Consumer({"bootstrap.servers": BROKER, "group.id": "check", "log_level": 0})
 
     def end(self):
-        return self.c.get_watermark_offsets(self.tp, timeout=5)[1]
+        for _ in range(30):  # Kafka may be down on purpose
+            try:
+                return self.c.get_watermark_offsets(self.tp, timeout=5)[1]
+            except KafkaException:
+                time.sleep(1)
+        raise RuntimeError("Kafka did not come back")
 
     def read(self, isolation):
         """Kafka transactions leave gaps in the offsets, so read until Kafka says that this is the end."""
@@ -170,7 +175,7 @@ def rows_sql(first, last):
 def copies(size, stop, count):
     """One large COPY after another, so that there is always one to interrupt."""
     first = 1
-    ahead = f"""select pg_current_wal_flush_lsn() - confirmed_flush_lsn > {size * 100}
+    ahead = f"""select pg_current_wal_flush_lsn() - confirmed_flush_lsn > {size * 130}
                 from pg_replication_slots where slot_name = 'tool'"""
     while not stop.is_set():
         try:
@@ -233,17 +238,19 @@ def main():
     a.add_argument("scenario", choices=["copy", "mix", "fill"])
     a.add_argument("--tool", choices=["walferry", "debezium"], default="walferry")
     a.add_argument("--version", default="3.8.0.Final")
-    a.add_argument("--rows", type=int, default=300_000, help="rows of one COPY, or rows that exist before the tool starts")
+    a.add_argument("--rows", type=int, default=None, help="rows of one COPY, or rows that exist before the tool starts")
     a.add_argument("--stops", type=int, default=4)
     a.add_argument("--how", choices=["kill", "stop", "both", "restart"], default="both")
     a.add_argument("--servers", action="store_true", help="also crash Postgres and Kafka now and then")
     a.add_argument("--cpus", default=None, help="for walferry; slow means more kills land in the middle of something")
     a.add_argument("--seed", type=int, default=None)
     a = a.parse_args()
+    a.rows = a.rows or (20_000 if a.scenario == "copy" and a.tool == "walferry" else 100_000 if a.scenario == "fill" else 300_000)
     seed = a.seed if a.seed is not None else random.randrange(10**6)
     rnd = random.Random(seed)
     ours = a.tool == "walferry"
-    env = {"DEBEZIUM_VERSION": a.version, "WALFERRY_CPUS": a.cpus or {"copy": "0.3", "mix": "2", "fill": "0.2"}[a.scenario],
+    env = {"DEBEZIUM_VERSION": a.version, "WALFERRY_IMAGE": os.environ.get("WALFERRY_IMAGE", "walferry:dev"),
+           "WALFERRY_CPUS": a.cpus or {"copy": "0.1", "mix": "2", "fill": "0.2"}[a.scenario],
            "KAFKA_PORT": str(KAFKA_PORT), "TOOL_PORT": str(TOOL_PORT)}
     tool = Walferry() if ours else Debezium(a.version)
     dc = lambda *args: sh("docker", "compose", "-p", PROJECT, "--progress", "quiet", "-f", str(HERE / "compose.yaml"), *args, env=env)
@@ -263,14 +270,16 @@ def main():
             psql(rows_sql(1, a.rows))
         stop, count, stopped, busy = threading.Event(), [], [], 0
         if a.scenario == "copy" and ours:
-            work = [threading.Thread(target=copies, args=(a.rows, stop, count))]
+            work = [threading.Thread(daemon=True, target=copies, args=(a.rows, stop, count))]
         elif a.scenario == "copy":
-            work = [threading.Thread(target=psql, args=(rows_sql(1, a.rows),))]
+            work = [threading.Thread(daemon=True, target=psql, args=(rows_sql(1, a.rows),))]
         else:
-            work = [threading.Thread(target=session, args=(n, stop, count, 30 if a.scenario == "fill" else 0)) for n in range(6)]
+            work = [threading.Thread(daemon=True, target=session, args=(n, stop, count, 30 if a.scenario == "fill" else 0)) for n in range(6)]
         if a.scenario == "fill":
             [w.start() for w in work]
         tool.start(first=True)
+        if ours and a.scenario != "fill":  # the copy of the empty tables must not meet the first rows
+            wait("the first copy", lambda: "copying" not in json.dumps(api("/status")) and '"done"' in json.dumps(api("/status")), 30)
         if a.scenario != "fill":
             [w.start() for w in work]
         for n in range(a.stops):

@@ -42,6 +42,8 @@ macro_rules! needs_person {
 /// Commit at least this often while the stream is busy.
 const BATCH_TIME: Duration = Duration::from_millis(100);
 const BATCH_RECORDS: u64 = 100_000;
+/// How often to look for tables that joined the publication.
+const NEW_TABLES: Duration = Duration::from_secs(10);
 /// How often an idle pipeline saves its position, so that Postgres can drop old log files.
 const IDLE_SAVE: Duration = Duration::from_secs(10);
 /// A single transaction that takes longer is committed to Kafka in parts (Kafka's own limit is 10 minutes).
@@ -146,6 +148,7 @@ struct Engine<'a> {
     to_copy: VecDeque<String>,
     copying: Option<Copying>,
     copy_not_before: Instant,
+    tables_checked: Instant,
     key: Vec<u8>,
     value: Vec<u8>,
 }
@@ -194,6 +197,7 @@ async fn run(kafka: &Kafka, cfg: &Pipeline, status: &Status, shutdown: watch::Re
         to_copy,
         copying: None,
         copy_not_before: now,
+        tables_checked: now,
         key: Vec::with_capacity(256),
         value: Vec::with_capacity(4096),
         state,
@@ -241,12 +245,6 @@ async fn publication(pg: &Client, cfg: &Pipeline) -> Result<Vec<Published>> {
                 pipeline = cfg.name,
                 table = t.full_name(),
                 "no primary key: Postgres refuses updates and deletes on it"
-            );
-        }
-        if cfg.backfill == Backfill::Initial && !t.has_primary_key {
-            needs_person!(
-                "{} has no primary key, which a backfill needs; add one, or set backfill = \"never\"",
-                t.full_name()
             );
         }
     }
@@ -424,10 +422,39 @@ impl Engine<'_> {
         {
             self.commit().await?;
         }
+        if self.cfg.backfill == Backfill::Initial && self.tables_checked.elapsed() >= NEW_TABLES {
+            self.tables_checked = Instant::now();
+            self.check_tables().await?;
+        }
         if self.unseen.len() > 50_000 {
             let snapshot = self.snapshot().await?;
             self.unseen.retain(|xid| !snapshot.sees(*xid));
         }
+        Ok(())
+    }
+
+    /// Copies tables that joined the publication, and forgets those that left it: if one comes back,
+    /// it has missed changes and must be copied again.
+    async fn check_tables(&mut self) -> Result<()> {
+        let all = pg::published(&self.pg, &self.cfg.publication).await?.unwrap_or_default();
+        let names: HashSet<_> = all
+            .iter()
+            .map(Published::full_name)
+            .filter(|n| self.cfg.tables.is_empty() || self.cfg.tables.contains(n))
+            .collect();
+        self.state.tables.retain(|name, _| names.contains(name));
+        self.to_copy.retain(|name| names.contains(name));
+        if self.copying.as_ref().is_some_and(|c| !names.contains(&c.table.full_name())) {
+            self.copying = None;
+        }
+        for name in names {
+            if !self.state.tables.contains_key(&name) {
+                tracing::info!(pipeline = self.cfg.name, table = name, "a new table in the publication");
+                self.state.tables.insert(name.clone(), Copy::START);
+                self.to_copy.push_back(name);
+            }
+        }
+        self.status.set_tables(&self.state.tables);
         Ok(())
     }
 
@@ -620,9 +647,8 @@ impl Engine<'_> {
         let Some(mut copying) = self.copying.take() else {
             let Some(name) = self.to_copy.pop_front() else { return Ok(()) };
             let all = pg::published(&self.pg, &self.cfg.publication).await?.unwrap_or_default();
-            let Some(table) = all.into_iter().find(|t| t.full_name() == name) else {
-                bail!("{name} left the publication while it was waiting to be copied");
-            };
+            // It may have left the publication while it waited.
+            let Some(table) = all.into_iter().find(|t| t.full_name() == name) else { return Ok(()) };
             // A transaction that wrote to the table before it was published is not in the stream, and
             // a snapshot does not show it before it ends. So wait for all such transactions first.
             let writers = pg::writers(&self.pg, table.oid).await?;
@@ -684,7 +710,11 @@ impl Engine<'_> {
         let mut key: Vec<_> =
             columns.iter().enumerate().filter_map(|(i, c)| Some((c.key_position?, i, c))).collect();
         key.sort_by_key(|(position, ..)| *position);
-        ensure!(!key.is_empty(), "{name} has no primary key any more");
+        if key.is_empty() && rows_before > 0 {
+            needs_person!(
+                "{name} lost its primary key during its copy; drop the slot and run `walferry reset` to copy again"
+            );
+        }
         let key_list = key.iter().map(|(_, _, c)| pg::ident(&c.name)).collect::<Vec<_>>().join(", ");
         let mut conditions = Vec::new();
         if let Some(filter) = &table.filter {
@@ -702,9 +732,12 @@ impl Engine<'_> {
                 .collect();
             conditions.push(format!("({key_list}) > ({})", values.join(", ")));
         }
-        let limit = copying.rows_per_chunk;
+        // Without a primary key there is no place to go on from, so the table is copied in one piece.
+        let limit = if key.is_empty() { usize::MAX } else { copying.rows_per_chunk };
+        let order =
+            if key.is_empty() { String::new() } else { format!(" order by {key_list} limit {limit}") };
         let sql = format!(
-            "select {} from {}{}{} order by {key_list} limit {limit}",
+            "select {} from {}{}{}{order}",
             columns.iter().map(|c| pg::ident(&c.name)).collect::<Vec<_>>().join(", "),
             table.sql_name(),
             if conditions.is_empty() { "" } else { " where " },
@@ -744,6 +777,15 @@ impl Engine<'_> {
             self.emit(&plan, Op::Read, None, Some(&cells), &origin).await?;
             rows += 1;
             bytes += self.value.len();
+            if self.batch_started.elapsed() >= SPLIT_AFTER {
+                tracing::warn!(
+                    pipeline = self.cfg.name,
+                    table = name,
+                    "a very long copy is committed to Kafka in parts; a crash now can repeat it"
+                );
+                self.sink.commit(None).await?;
+                self.records = 0;
+            }
             if rows == limit {
                 last = Some(
                     key_places.iter().map(|i| row.get(*i).unwrap_or_default().to_owned()).collect::<Vec<_>>(),

@@ -34,7 +34,7 @@ services:
     environment: { KAFKA_HEAP_OPTS: "-Xms1g -Xmx1g" }
     ports: ["127.0.0.1:${TOOL_PORT:-28083}:8083"]
   walferry:
-    image: walferry:dev
+    image: ${WALFERRY_IMAGE:-walferry:dev}
     build: { context: ../.. }
     cpus: ${WALFERRY_CPUS:-2}
     volumes: ["./walferry.toml:/etc/walferry.toml:ro"]
