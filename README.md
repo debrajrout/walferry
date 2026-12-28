@@ -4,6 +4,8 @@ A small Postgres change data capture (CDC) connector in Rust. CDC means: it read
 delete from Postgres and writes it to Kafka. walferry writes the same messages as Debezium's Postgres
 connector, so tools that read Debezium topics can read walferry's topics too.
 
+**[Docs and numbers](https://debrajrout.github.io/walferry/)**
+
 **Status: version 0.1.0, not released, never used in production.** The connector works in its tests.
 Do not use it for anything important yet.
 
@@ -13,8 +15,8 @@ Each point has a test in this repository that you can run yourself.
 
 - **Keeps what Debezium loses.** Real nulls, large unchanged values, nested arrays and more:
   [the full list](docs/COMPARISON.md).
-- **Small.** One pipeline used 44 MB of memory where Debezium used 667 MB or more, and it caught up about 3 times
-  as fast ([numbers and method](lab/baseline/README.md)). Two million rows in one transaction pass in a 128 MB
+- **Small.** One pipeline used 46 MB of memory where Debezium used 674 MB or more, and it caught up almost 4
+  times as fast ([numbers and method](lab/baseline/README.md)). Two million rows in one transaction pass in a 128 MB
   container, also when Kafka is slow.
 - **Exactly once by default**, for readers that use `read_committed`. The crash tests kill walferry, Postgres and
   Kafka at random moments, then compare every row.
@@ -32,7 +34,7 @@ Debezium has many years of production use, and walferry has none yet.
 4. **Gentle on the source database.** No triggers, no extra tables, no blocked DDL.
 
 Not planned for the first version: other databases, other destinations, a UI, custom transforms.
-See [ROADMAP.md](ROADMAP.md).
+More sources and destinations come after it, see [ROADMAP.md](ROADMAP.md).
 
 ## Try it
 
@@ -187,13 +189,15 @@ The options for decimals, times, binary and intervals are in [docs/CONFIG.md](do
 
 ## Not there yet
 
-- Re-reading large values that did not change in an update. They are sent as a placeholder, like Debezium does.
 - `TRUNCATE` is only counted and logged.
 - PostGIS types come as text.
 - Postgres versions before 15 are not supported.
 
 ## What is here
 
+- [`docs/GOALS.md`](docs/GOALS.md): what we want to achieve, and what is not done yet
+- [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md): one change on its way from Postgres to Kafka, and what a crash does
+- [`docs/OPERATE.md`](docs/OPERATE.md): Postgres setup, metrics, alerts and failover
 - [`docs/CONFIG.md`](docs/CONFIG.md): every setting, its default and what it means
 - [`docs/COMPARISON.md`](docs/COMPARISON.md): what differs from Debezium, with the test that shows it
 - [`docs/PLAN.md`](docs/PLAN.md): design, phases and the gate for each phase

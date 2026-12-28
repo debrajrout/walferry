@@ -11,6 +11,8 @@ No version has been released yet.
 - JSON and Avro messages in Debezium's shape, and a flat format for unwrapped rows.
 - Schema registry support for Avro messages, in Confluent's wire format.
 - Encryption and login to Kafka are part of the normal build. A password in the Kafka settings now really reaches Kafka. Connection errors show their real reason in `/status`.
+- A docs site, made from the Markdown files in this repository.
+- `large_values = "read"` sends the real value of a large column that an update did not touch, instead of a placeholder.
 - After a failover walferry checks that the new primary has everything that Kafka has. New slots can be
   copied to a standby (Postgres 17 or newer).
 - A test kit: a correctness checker, crash tests, edge-case tests, a comparison with Debezium and a benchmark.

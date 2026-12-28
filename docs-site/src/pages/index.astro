@@ -1,0 +1,214 @@
+---
+import '@fontsource-variable/archivo/wdth.css';
+import '@fontsource-variable/spline-sans-mono';
+import '../styles/landing.css';
+import bench from '../data/bench.json';
+import proof from '../data/proof.json';
+
+const base = '/walferry/';
+const github = 'https://github.com/debrajrout/walferry';
+const title = 'walferry: Postgres changes to Kafka, without a JVM';
+const description = 'A small Rust program that carries every insert, update and delete from Postgres to Kafka in the message format of Debezium, with public proof that no row is lost.';
+const number = (n: number) => n.toLocaleString('en-US');
+const stops = proof.kinds.flatMap((k) => Array(k.count).fill(k.id));
+// Mixed, as they happened at random moments. Always the same order, so that builds are repeatable.
+let seed = 7;
+for (let i = stops.length - 1; i > 0; i--) {
+  seed = (seed * 16807) % 2147483647;
+  const j = seed % (i + 1);
+  [stops[i], stops[j]] = [stops[j], stops[i]];
+}
+const total = stops.length;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content="https://debrajrout.github.io/walferry/" />
+    <link rel="canonical" href="https://debrajrout.github.io/walferry/" />
+    <link rel="icon" href={`${base}mark.svg`} type="image/svg+xml" />
+    <meta name="theme-color" content="#d9e8ee" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="bar">
+      <a class="name" href={base}><img src={`${base}mark.svg`} alt="" width="30" height="30" />walferry</a>
+      <nav aria-label="Main">
+        <a href={`${base}quickstart/`}>Docs</a>
+        <a href={`${base}benchmarks/`}>Benchmarks</a>
+        <a href={`${base}correctness/`}>The proof</a>
+        <a href={github}>GitHub</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div class="pitch">
+          <h1>Every Postgres change gets across.</h1>
+          <p>
+            walferry carries inserts, updates and deletes from Postgres to Kafka, in the message format of Debezium.
+            One small Rust program, no JVM. Sink it whenever you like.
+          </p>
+          <div class="go">
+            <a class="button" href={`${base}quickstart/`}>Try it in five minutes</a>
+            <a class="plain" href={`${base}goals/`}>What we want to achieve</a>
+          </div>
+        </div>
+
+        <div class="strait" id="strait">
+          <div class="shore left">
+            <h2>Postgres</h2>
+            <p class="count"><b data-n="pg">0</b> rows committed</p>
+            <div class="quay" data-quay="pg"></div>
+          </div>
+          <div class="water">
+            <div class="ferry" data-ferry aria-hidden="true">
+              <div class="deck" data-deck></div>
+              <svg viewBox="0 0 220 74"><path d="M150 0h34v24h-34z" fill="#fff"/><path d="M156 7h8v8h-8zM170 7h8v8h-8z" fill="#0e2a3b"/><path d="M4 24h212l-22 34H26z" fill="#fff"/><path d="M15 42h190l-11 16H26z" fill="#c8321f"/><text x="66" y="39">WALFERRY</text></svg>
+            </div>
+            <svg class="waves" aria-hidden="true" preserveAspectRatio="xMinYMin slice" viewBox="0 0 1500 150"><path d="M0 14q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0q15-9 30 0t30 0V150H0z"/></svg>
+          </div>
+          <div class="shore right">
+            <h2>Kafka</h2>
+            <p class="count"><b data-n="kafka">0</b> rows committed</p>
+            <div class="quay" data-quay="kafka"></div>
+          </div>
+        </div>
+        <div class="helm">
+          <button type="button" class="button red" data-sink>Sink the ferry</button>
+          <p class="log" data-log role="status">Rows board in the order they were committed.</p>
+          <p class="tally"><b data-n="sunk">0</b> sunk</p>
+          <p class="tally"><b>0</b> rows lost</p>
+        </div>
+        <p class="small wide">A drawing of the idea. The real test is below.</p>
+      </section>
+
+      {bench.facts && (
+        <dl class="facts">
+          {bench.facts.map((f) => <div><dt>{f.what}</dt><dd>{f.value}</dd><dd class="than">{f.than}</dd></div>)}
+        </dl>
+      )}
+
+      <section class="proof">
+        <div>
+          <h2>{number(total)} stops and crashes. All {proof.changes} changes arrived.</h2>
+          <p>
+            Each mark is one stop at a random moment, in one test run of {proof.minutes} minutes. After every {proof.perRun},
+            each row version in Kafka was compared with Postgres: nothing lost, wrong or out of order, and nothing twice for readers of
+            committed rows.
+          </p>
+          <ul class="key">
+            {proof.kinds.map((k) => <li><i class={k.id} />{number(k.count)} {k.label}</li>)}
+          </ul>
+          <p>
+            <a href={`${base}correctness/`}>How the test works</a>. It is in the repository, so you can run it against
+            walferry or against Debezium. This run was on 28 December 2026, on the build before encryption, failover and
+            reading large values were added. Later builds passed shorter crash tests.
+          </p>
+        </div>
+        <div class="marks" role="img" aria-label={`${number(total)} marks, one for each stop`}>
+          {stops.map((k) => <i class={k} />)}
+        </div>
+      </section>
+
+      {bench.groups && (
+        <section class="numbers">
+          <h2>{bench.headline}</h2>
+          <p class="lead">{bench.lead}</p>
+          <div class="charts">
+            {bench.groups.map((g) => (
+              <figure>
+                <figcaption><b>{g.title}</b> {g.unit}</figcaption>
+                {g.rows.map((r) => (
+                  <div class:list={['row', { own: r.own }]}>
+                    <span class="who">{r.name}</span>
+                    <span class="track"><span class="fill" style={`width:${(100 * r.value) / Math.max(...g.rows.map((x) => x.value))}%`} /><span class="value">{number(r.value)}</span></span>
+                  </div>
+                ))}
+              </figure>
+            ))}
+          </div>
+          <p class="small">{bench.note} <a href={`${base}benchmarks/`}>All results, also where others win</a></p>
+        </section>
+      )}
+
+      <section class="keeps">
+        <h2>Values that Debezium drops on the way</h2>
+        <p class="lead">We ran both on the same changes and compared every field. These came out different.</p>
+        <table>
+          <thead><tr><th>In Postgres</th><th>Debezium 3.8.0 sends</th><th>walferry sends</th></tr></thead>
+          <tbody>
+            <tr><td>A real <code>null</code> in a column with the default <code>'r'</code></td><td><code>"r"</code></td><td><code>null</code></td></tr>
+            <tr><td>A numeric array that holds <code>NaN</code></td><td><code>null</code> for the whole array</td><td>the array</td></tr>
+            <tr><td>Arrays inside arrays</td><td><code>null</code> for each inner array</td><td>the values</td></tr>
+            <tr><td>A large array of dates that the update did not touch</td><td><code>null</code>, as if it was erased</td><td>a placeholder, or the real value if you ask for it</td></tr>
+          </tbody>
+        </table>
+        <p><a href={`${base}debezium/`}>The full list, with the test for each line</a></p>
+      </section>
+
+      <section class="swap">
+        <div>
+          <h2>What reads Debezium can read walferry</h2>
+          <p>
+            Same topic names, same keys, same message fields, in JSON or Avro. walferry creates its own slot, copies the rows that already exist, and needs no table in your database.
+          </p>
+          <p><a href={`${base}configuration/`}>Every setting</a></p>
+        </div>
+        <pre tabindex="0"><code>{`[kafka]
+brokers = "localhost:9092"
+
+[[pipeline]]
+name = "shop"
+slot = "shop"
+publication = "shop"
+topic_prefix = "shop"
+
+[pipeline.postgres]
+host = "localhost"
+database = "shop"
+user = "cdc"
+password_env = "PG_PASSWORD"`}</code></pre>
+      </section>
+
+      <section class="aim">
+        <h2>What we want to achieve</h2>
+        <p class="big">
+          Getting changes out of Postgres should not need a JVM and a gigabyte of memory. And “no row is lost” should be
+          something you can check, not something you are told.
+        </p>
+        <div class="state">
+          <div>
+            <h3>Works in every test today</h3>
+            <ul>
+              <li>Streaming, and copying the rows that already exist</li>
+              <li>Exactly once, on by default</li>
+              <li>JSON and Avro with a schema registry</li>
+              <li>Encrypted Kafka and Postgres connections</li>
+              <li>Going on after a failover to a standby</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Before a first release</h3>
+            <ul>
+              <li>A run of several days under load</li>
+              <li>Signed images and binaries</li>
+            </ul>
+            <p>Nobody has used walferry in production yet. Debezium has many years of that. Please do not trust walferry with anything important before 0.1.</p>
+          </div>
+        </div>
+        <div class="go">
+          <a class="button" href={`${base}quickstart/`}>Try it in five minutes</a>
+          <a class="plain" href={github}>Read the code on GitHub</a>
+        </div>
+      </section>
+    </main>
+    <footer>Apache-2.0. Postgres 15 or newer. Every number on this page comes from a test in <a href={github}>the repository</a>.</footer>
+    <script src="../ferry.ts"></script>
+  </body>
+</html>

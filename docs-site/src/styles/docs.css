@@ -1,0 +1,36 @@
+:root {
+  --sl-font: 'Archivo Variable', sans-serif;
+  --sl-font-mono: 'Spline Sans Mono Variable', monospace;
+  --sl-content-width: 48rem;
+  --sl-color-accent-low: #123f52;
+  --sl-color-accent: #2f93b0;
+  --sl-color-accent-high: #b9e2ee;
+  --sl-color-bg: #0c2230;
+  --sl-color-bg-nav: #0a1c28;
+  --sl-color-bg-sidebar: #0a1c28;
+  --route-own: #f7c600;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #d3e8ef;
+  --sl-color-accent: #0f5c73;
+  --sl-color-accent-high: #0b4353;
+  --sl-color-text: #22404f;
+  --sl-color-white: #0e2a3b;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #eaf1f4;
+  --sl-color-bg-sidebar: #f4f8fa;
+}
+h1, .sl-markdown-content :is(h2, h3), .site-title { font-stretch: 118%; letter-spacing: -0.01em; }
+.sl-markdown-content table { display: table; width: 100%; font-variant-numeric: tabular-nums; }
+.sl-markdown-content :is(td, th) { vertical-align: top; }
+.route { width: 100%; height: auto; font-family: var(--sl-font); }
+.route .box rect { fill: none; stroke: var(--sl-color-gray-3); stroke-width: 1.5; }
+.route .box .own { fill: var(--route-own); stroke: none; }
+.route text { fill: var(--sl-color-white); }
+.route .name { font-weight: 750; font-size: 19px; font-stretch: 118%; }
+.route .note { font-size: 14.500px; }
+.route g text[x='256'] { fill: #0e2a3b; }
+.route path { fill: none; stroke: var(--sl-color-white); stroke-width: 2; }
+.route .back { stroke-dasharray: 5 5; }
+.route .back:last-child { stroke-dasharray: none; }
+@media (max-width: 40rem) { .sl-markdown-content table { display: block; overflow-x: auto; } }

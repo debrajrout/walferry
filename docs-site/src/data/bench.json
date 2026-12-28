@@ -1,0 +1,118 @@
+{
+  "headline": "46 MB of memory, where Debezium used 674",
+  "lead": "We stopped each tool, wrote a million small rows (or 32,000 large ones), started it again and let it catch up. DeltaForge is the closest rival: another open-source change reader in Rust, with more sources and targets.",
+  "note": "28 December 2026, one Apple-silicon laptop, 2 cores for the tool, 3 runs each. Speed is the middle run, memory the highest. Differences below about 30% are a tie. DeltaForge is ahead with large rows. Tuned Debezium with a 1 GB heap did not finish the large rows within 240 seconds.",
+  "facts": [
+    {
+      "what": "Highest memory, one pipeline",
+      "value": "46 MB",
+      "than": "Debezium with its smallest heap in our test: 674 MB"
+    },
+    {
+      "what": "Catching up on small rows",
+      "value": "307,692 rows/s",
+      "than": "almost 4 times tuned Debezium, on 2 cores of a laptop"
+    },
+    {
+      "what": "Rows lost in 1,056 stops and crashes",
+      "value": "0",
+      "than": "out of 14.5 million changes"
+    }
+  ],
+  "groups": [
+    {
+      "title": "Memory, one pipeline",
+      "unit": "highest MB, less is better",
+      "rows": [
+        {
+          "name": "walferry",
+          "value": 46,
+          "own": true
+        },
+        {
+          "name": "DeltaForge",
+          "value": 199,
+          "own": false
+        },
+        {
+          "name": "Debezium, 512 MB heap",
+          "value": 674,
+          "own": false
+        },
+        {
+          "name": "Debezium, tuned",
+          "value": 1192,
+          "own": false
+        }
+      ]
+    },
+    {
+      "title": "Speed, one pipeline",
+      "unit": "rows per second, small rows",
+      "rows": [
+        {
+          "name": "walferry",
+          "value": 307692,
+          "own": true
+        },
+        {
+          "name": "DeltaForge",
+          "value": 224719,
+          "own": false
+        },
+        {
+          "name": "Debezium, 512 MB heap",
+          "value": 77065,
+          "own": false
+        },
+        {
+          "name": "Debezium, tuned",
+          "value": 80710,
+          "own": false
+        }
+      ]
+    },
+    {
+      "title": "Speed, eight pipelines",
+      "unit": "rows per second, small rows",
+      "rows": [
+        {
+          "name": "walferry",
+          "value": 500000,
+          "own": true
+        },
+        {
+          "name": "DeltaForge",
+          "value": 416320,
+          "own": false
+        },
+        {
+          "name": "Debezium, tuned",
+          "value": 66836,
+          "own": false
+        }
+      ]
+    },
+    {
+      "title": "Speed, large rows",
+      "unit": "rows of 20 KB per second, eight pipelines",
+      "rows": [
+        {
+          "name": "walferry",
+          "value": 26381,
+          "own": true
+        },
+        {
+          "name": "DeltaForge",
+          "value": 35595,
+          "own": false
+        },
+        {
+          "name": "Debezium, 2 GB heap",
+          "value": 5680,
+          "own": false
+        }
+      ]
+    }
+  ]
+}
