@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
-# TLS and SASL for Kafka. Builds OpenSSL from source, so it is off for quick local builds.
+default = ["kafka-tls"]
+# TLS and SASL for Kafka. Builds OpenSSL from source; for a quicker local build use `--no-default-features`.
 kafka-tls = ["rdkafka/ssl-vendored"]
 
 [dependencies]

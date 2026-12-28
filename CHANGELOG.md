@@ -10,4 +10,7 @@ No version has been released yet.
 - Exactly-once delivery by default, using Kafka transactions. At-least-once is available as an option.
 - JSON and Avro messages in Debezium's shape, and a flat format for unwrapped rows.
 - Schema registry support for Avro messages, in Confluent's wire format.
+- Encryption and login to Kafka are part of the normal build. A password in the Kafka settings now really reaches Kafka. Connection errors show their real reason in `/status`.
+- After a failover walferry checks that the new primary has everything that Kafka has. New slots can be
+  copied to a standby (Postgres 17 or newer).
 - A test kit: a correctness checker, crash tests, edge-case tests, a comparison with Debezium and a benchmark.

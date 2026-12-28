@@ -4,9 +4,8 @@ WORKDIR /src
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 COPY . .
-ARG FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo build --release --locked --features "$FEATURES" && cp target/release/walferry /walferry
+    cargo build --release --locked && cp target/release/walferry /walferry
 
 FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /walferry /walferry

@@ -207,11 +207,23 @@ pub async fn slot(client: &Client, name: &str) -> Result<Option<Slot>> {
 }
 
 pub async fn create_slot(client: &Client, name: &str) -> Result<Lsn> {
-    let row = client
-        .query_one("select lsn::text from pg_create_logical_replication_slot($1, 'pgoutput')", &[&name])
-        .await
-        .with_context(|| format!("creating slot {name}"))?;
+    let version: i32 =
+        client.query_one("select current_setting('server_version_num')::int", &[]).await?.get(0);
+    // From Postgres 17 on, a standby can keep a copy of a slot that allows it. Without standbys this changes nothing.
+    let options = if version >= 170_000 { ", false, false, true" } else { "" };
+    let sql = format!("select lsn::text from pg_create_logical_replication_slot($1, 'pgoutput'{options})");
+    let row = client.query_one(&sql, &[&name]).await.with_context(|| format!("creating slot {name}"))?;
     row.get::<_, String>(0).parse().map_err(|e: String| anyhow!(e))
+}
+
+/// Where a server left an older timeline, from the history file of its own timeline.
+/// Each line is `timeline <tab> position <tab> reason`. `None` if it never was on that timeline.
+#[must_use]
+pub fn left_timeline(history: &str, timeline: u32) -> Option<Lsn> {
+    history.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next()?.parse::<u32>().ok()? == timeline).then(|| parts.next()?.parse().ok()).flatten()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,6 +434,15 @@ mod tests {
         assert_eq!(ident("a\"b"), "\"a\"\"b\"");
         assert_eq!(literal("it's"), "'it''s'");
         assert_eq!(literal("a\\'b"), " E'a\\\\''b'");
+    }
+
+    #[test]
+    fn timelines() {
+        let history = "1\t0/3000148\tno recovery target specified\n\n2\t16/B374D848\tbefore 2026\n";
+        assert_eq!(left_timeline(history, 1), Some(Lsn(0x300_0148)));
+        assert_eq!(left_timeline(history, 2), Some(Lsn(0x16_B374_D848)));
+        assert_eq!(left_timeline(history, 3), None);
+        assert_eq!(left_timeline("", 1), None);
     }
 
     #[test]

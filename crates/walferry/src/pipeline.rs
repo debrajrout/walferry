@@ -191,11 +191,13 @@ async fn run(
     // Only after we hold the lock: this locks out the previous writer for good.
     let sink = Sink::open(kafka, cfg).await?;
     let saved = sink.load_state().await?.map(|b| State::read(&b)).transpose()?;
-    let state = resume(&pg, cfg, &server, saved, &tables).await?;
+    let mut state = resume(&pg, cfg, &server, saved, &tables).await?;
 
     let start = state.lsn;
     let config = pg::replication_config(&cfg.postgres, &cfg.slot, &cfg.publication, start)?;
-    let mut stream = ReplicationClient::connect(config).await.context("starting the change stream")?;
+    let mut stream = ReplicationClient::connect_gated(config).await.context("starting the change stream")?;
+    follow_failover(&mut stream, &mut state, cfg).await?;
+    stream.start().await.context("starting the change stream")?;
     stream.wait_started().await.context("starting the change stream")?;
     tracing::info!(pipeline = cfg.name, position = %start, tables = tables.len(), "streaming");
 
@@ -341,6 +343,7 @@ async fn resume(
                 version: State::VERSION,
                 system_id: server.system_id.clone(),
                 slot: cfg.slot.clone(),
+                timeline: None,
                 lsn,
                 tables: [].into(),
             }
@@ -353,6 +356,43 @@ async fn resume(
         }
     }
     Ok(state)
+}
+
+/// After a failover: goes on only if the new primary has everything that Kafka already has.
+///
+/// `resume` sees when the new primary's log ends before our position. But once the new primary has
+/// written more, its log is longer and only the place where it left the old timeline shows the loss.
+/// Asked on the stream's own connection, so it is about the server that the stream comes from.
+async fn follow_failover(stream: &mut ReplicationClient, state: &mut State, cfg: &Pipeline) -> Result<()> {
+    let now = stream.identify_system().await.context("asking for the timeline")?.timeline;
+    if let Some(before) = state.timeline.filter(|before| *before != now) {
+        let again = "the tables must be copied again: run `walferry reset`";
+        // Timeline 1 has no history: nothing came before it.
+        let left = if now > 1 {
+            let history = stream.timeline_history(now).await.context("asking for the timeline's history")?;
+            pg::left_timeline(&String::from_utf8_lossy(&history.content), before)
+        } else {
+            None
+        };
+        match left {
+            None => needs_person!(
+                "this server (timeline {now}) does not come from the one walferry read before (timeline {before}); {again}"
+            ),
+            Some(left) if state.lsn > left => needs_person!(
+                "Kafka has changes up to {}, but this server took over at {left}: it lost its newest changes in a failover; {again}",
+                state.lsn
+            ),
+            Some(left) => tracing::info!(
+                pipeline = cfg.name,
+                before,
+                now,
+                took_over_at = %left,
+                "a failover; the new primary has everything that Kafka has"
+            ),
+        }
+    }
+    state.timeline = Some(now);
+    Ok(())
 }
 
 impl Engine<'_> {

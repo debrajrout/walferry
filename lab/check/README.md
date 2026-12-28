@@ -59,6 +59,11 @@ Odd situations, one after the other. Run all, or name the cases you want.
 - `at_least_once`: four hard kills during inserts. Every row still arrives. Repeats are allowed in this mode.
 - `encrypted`: TLS to Postgres. A wrong or unknown certificate is refused on both connections, with
   `verify-full`.
+- `encrypted_kafka`: TLS and a password (SCRAM) to Kafka, also with the system's own certificates and while Kafka
+  restarts. An unknown certificate, a wrong host name and a wrong password are refused, and `/status` says why.
+- `failover`: a real standby is promoted. Once under load, when it has everything that Kafka has: walferry goes on and
+  Kafka holds exactly the rows of the new primary. Once when Kafka has more: walferry stops, even though the new
+  primary has already written past the old position.
 - `odd_names`: spaces, quotes, dashes and non-ASCII letters in schema, table and column names. The topic for
   `"Order Lines"` is `Order_Lines`.
 - `text_keys`: a table keyed by text, number and uuid, with tricky sort orders, `NaN` and `Infinity`. The
@@ -98,7 +103,7 @@ Run these from the repository root:
 
 ```sh
 python -m unittest discover lab/check            # checker tests, no containers
-LAB=5 python lab/check/edge.py                   # all 16 cases
+LAB=5 python lab/check/edge.py                   # all 18 cases
 LAB=5 python lab/check/edge.py reset lost_position
 LAB=7 python lab/check/same.py                   # walferry and Debezium messages
 LAB=8 python lab/check/same.py --avro            # Avro messages and their schemas

@@ -1,7 +1,7 @@
 //! The Kafka side: messages and progress, written together.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -20,13 +20,50 @@ const STATE_KEY: &str = "state";
 /// Kafka's own default is 1 MB, which a single wide row can pass.
 const MAX_MESSAGE_BYTES: &str = "67108864";
 
+/// The last thing that went wrong with a connection. The library tries again for ever, so a wrong password
+/// or certificate would otherwise look like a plain timeout.
+#[derive(Clone, Default)]
+struct Trouble(Arc<Mutex<Option<String>>>);
+
+impl Trouble {
+    fn note(&self, e: &KafkaError, reason: &str) {
+        // It follows every other error and says less.
+        if !matches!(e, KafkaError::Global(RDKafkaErrorCode::AllBrokersDown)) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.to_owned());
+        }
+    }
+
+    /// Adds the last trouble to a failure to reach Kafka.
+    fn explain<T, E: Into<anyhow::Error>>(&self, result: Result<T, E>, doing: &'static str) -> Result<T> {
+        result.map_err(|e| {
+            let e = e.into();
+            match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+                Some(reason) => e.context(format!("{doing} (last connection error: {reason})")),
+                None => e.context(doing),
+            }
+        })
+    }
+}
+
+impl ClientContext for Trouble {
+    fn error(&self, e: KafkaError, reason: &str) {
+        self.note(&e, reason);
+        DefaultClientContext.error(e, reason);
+    }
+}
+
 /// Remembers the first message Kafka refused. librdkafka only reports failures to us.
 #[derive(Default)]
 struct Reports {
     failed: Mutex<Option<String>>,
+    trouble: Trouble,
 }
 
-impl ClientContext for Reports {}
+impl ClientContext for Reports {
+    fn error(&self, e: KafkaError, reason: &str) {
+        self.trouble.error(e, reason);
+    }
+}
 
 /// librdkafka also reports "end of partition" as an error, which is what we wait for.
 struct Reader;
@@ -71,6 +108,11 @@ impl Reports {
 fn client(cfg: &Kafka) -> Result<ClientConfig> {
     let mut c = ClientConfig::new();
     c.set("bootstrap.servers", &cfg.brokers).set("client.id", "walferry");
+    // OpenSSL is built in and does not know where this system keeps its certificates, so look in the usual places.
+    let own_ca = |key: &String| key.starts_with("ssl.ca.");
+    if cfg!(feature = "kafka-tls") && !cfg.options.keys().chain(cfg.options_env.keys()).any(own_ca) {
+        c.set("ssl.ca.location", "probe");
+    }
     for (key, value) in &cfg.options {
         c.set(key, value);
     }
@@ -78,6 +120,23 @@ fn client(cfg: &Kafka) -> Result<ClientConfig> {
         c.set(key, std::env::var(name).with_context(|| format!("environment variable {name}"))?);
     }
     Ok(c)
+}
+
+/// Adds our defaults for writing where the user chose nothing.
+/// Never copy settings with `config_map`: it is made for printing and replaces passwords with a placeholder.
+fn with_defaults(mut c: ClientConfig) -> ClientConfig {
+    for (key, value) in [
+        // At its fastest level: about half the size of lz4 for 3% more CPU (lab/baseline/compress.py).
+        ("compression.type", "zstd"),
+        ("linger.ms", "5"),
+        ("batch.size", "1000000"),
+        ("message.max.bytes", MAX_MESSAGE_BYTES),
+    ] {
+        if c.get(key).is_none() {
+            c.set(key, value);
+        }
+    }
+    c
 }
 
 /// Runs a blocking librdkafka call away from the async threads.
@@ -104,7 +163,7 @@ fn drain(producer: &ThreadedProducer<Reports>, limit: Duration) -> Result<(), Ka
 
 pub struct Sink {
     producer: ThreadedProducer<Reports>,
-    admin: AdminClient<DefaultClientContext>,
+    admin: AdminClient<Trouble>,
     kafka: Kafka,
     state_topic: String,
     transactional: bool,
@@ -117,16 +176,7 @@ impl Sink {
     /// Connects, and locks out any older walferry that still writes for this pipeline.
     pub async fn open(kafka: &Kafka, pipeline: &Pipeline) -> Result<Self> {
         let transactional = pipeline.delivery == Delivery::ExactlyOnce;
-        let mut c = ClientConfig::new();
-        // Defaults that the user may change.
-        // zstd at its fastest level: about half the size of lz4 for 3% more CPU (lab/baseline/compress.py).
-        c.set("compression.type", "zstd")
-            .set("linger.ms", "5")
-            .set("batch.size", "1000000")
-            .set("message.max.bytes", MAX_MESSAGE_BYTES);
-        for (key, value) in client(kafka)?.config_map() {
-            c.set(key, value);
-        }
+        let mut c = with_defaults(client(kafka)?);
         if c.get("compression.type") == Some("zstd") && c.get("compression.level").is_none() {
             c.set("compression.level", "1");
         }
@@ -153,7 +203,7 @@ impl Sink {
             c.create_with_context(Reports::default()).context("Kafka settings")?;
         let sink = Self {
             producer,
-            admin: client(kafka)?.create().context("Kafka settings")?,
+            admin: client(kafka)?.create_with_context(Trouble::default()).context("Kafka settings")?,
             kafka: kafka.clone(),
             state_topic: format!("{}.{}", kafka.state_topic, pipeline.name),
             transactional,
@@ -163,9 +213,8 @@ impl Sink {
         };
         if transactional {
             let p = sink.producer.clone();
-            blocking(move || p.init_transactions(Duration::from_secs(60)))
-                .await?
-                .context("starting Kafka transactions")?;
+            let result = blocking(move || p.init_transactions(Duration::from_secs(60))).await?;
+            sink.producer.context().trouble.explain(result, "starting Kafka transactions")?;
         }
         Ok(sink)
     }
@@ -176,7 +225,8 @@ impl Sink {
             new = new.set(key, value);
         }
         let timeout = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
-        for result in self.admin.create_topics([&new], &timeout).await.context("creating topics")? {
+        let results = self.admin.create_topics([&new], &timeout).await;
+        for result in self.admin.inner().context().explain(results, "creating topics")? {
             match result {
                 Ok(_) => tracing::info!(topic, "created the topic"),
                 Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
@@ -328,5 +378,24 @@ impl Sink {
             }
         }
         self.open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_reach_the_producer() {
+        let kafka: Kafka = toml::from_str(
+            r#"brokers = "k:1"
+            options = { "sasl.password" = "secret", "ssl.key.password" = "other", "linger.ms" = "9" }"#,
+        )
+        .unwrap();
+        let c = with_defaults(client(&kafka).unwrap());
+        assert_eq!(c.get("sasl.password"), Some("secret"));
+        assert_eq!(c.get("ssl.key.password"), Some("other"));
+        assert_eq!(c.get("linger.ms"), Some("9"), "the user's choice wins");
+        assert_eq!(c.get("compression.type"), Some("zstd"));
     }
 }

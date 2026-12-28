@@ -125,6 +125,18 @@ docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.toml:/etc/walferry.toml:r
 
   If the publication is missing and `tables` is empty, walferry stops with an error that says so.
 
+**Failover.** On Postgres 17 or newer, walferry can go on with a standby that was promoted:
+
+- On the standby, set `sync_replication_slots = on`, `hot_standby_feedback = on`, a `primary_slot_name`, and a
+  `dbname` in `primary_conninfo`. It then keeps a copy of walferry's slot.
+- On the primary, put the standby's slot name in `synchronized_standby_slots`. Then Kafka never gets a change that
+  the standby does not have yet.
+- Point `host` at a name that always leads to the primary.
+
+A slot that you made yourself, or that an older walferry made, needs its `failover` option turned on first.
+Without the setting on the primary, Kafka can be ahead of the standby. walferry notices that after the
+failover and stops with an error.
+
 ## Delivery
 
 - `exactly_once` (the default): the rows and the saved position go to Kafka in one Kafka transaction.
@@ -179,8 +191,6 @@ The options for decimals, times, binary and intervals are in [docs/CONFIG.md](do
 - `TRUNCATE` is only counted and logged.
 - PostGIS types come as text.
 - Postgres versions before 15 are not supported.
-- No TLS to Kafka unless it is built with `--features kafka-tls`. The Docker build takes the same
-  flag as `--build-arg FEATURES=kafka-tls`.
 
 ## What is here
 

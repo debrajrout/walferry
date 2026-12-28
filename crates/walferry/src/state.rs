@@ -12,6 +12,9 @@ pub struct State {
     pub version: u32,
     pub system_id: String,
     pub slot: String,
+    /// The server's timeline: a number that Postgres raises at every failover. Unknown in older saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<u32>,
     /// Every transaction that ends at or before this position is in Kafka.
     #[serde(with = "lsn_text")]
     pub lsn: Lsn,
@@ -78,6 +81,7 @@ mod tests {
             version: 1,
             system_id: "7".into(),
             slot: "s".into(),
+            timeline: Some(3),
             lsn: Lsn(0x16_B374_D848),
             tables: [("public.a".into(), Copy::START), ("public.b".into(), Copy::Done { rows: 3 })].into(),
         };
@@ -85,6 +89,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("16/B374D848"));
         assert_eq!(State::read(&bytes).unwrap(), state);
         assert!(State::read(&bytes[1..]).is_err());
+        let older = String::from_utf8(bytes.clone()).unwrap().replace("\"timeline\":3,", "");
+        assert_eq!(State::read(older.as_bytes()).unwrap().timeline, None);
         let newer = String::from_utf8(bytes).unwrap().replace("\"version\":1", "\"version\":2");
         assert!(State::read(newer.as_bytes()).unwrap_err().to_string().contains("version 2"));
     }

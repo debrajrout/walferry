@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Odd situations, one stack, one after the other. Usage: LAB=5 edge.py [name ...]"""
-import json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+import json, os, pathlib, subprocess, sys, threading, time, urllib.error, urllib.request
 
 os.environ.setdefault("LAB", "5")
 import crash, wire
@@ -19,13 +19,14 @@ def test(fn):
 class Tool:
     """One walferry container, for one pipeline with its own database."""
 
-    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m", tls='tls = "disable"', files=(), top=""):
+    def __init__(self, name, port=0, db=None, extra="", tables=(), backfill="initial", memory="256m", tls='tls = "disable"', files=(), top="",
+                 brokers="kafka:9092", env=(), host="postgres"):
         self.db, self.name, self.port = db or name, f"{PROJECT}-{name}-{port}", 28200 + LAB * 10 + port
         self.config = f"""
 [http]
 listen = "0.0.0.0:8083"
 [kafka]
-brokers = "kafka:9092"
+brokers = "{brokers}"
 {top}
 [[pipeline]]
 name = "{self.db}"
@@ -34,10 +35,10 @@ publication = "p"
 topic_prefix = "{self.db}"
 backfill = "{backfill}"
 tables = {json.dumps(list(tables))}
-postgres = {{ host = "postgres", database = "{self.db}", user = "postgres", password = "lab", {tls} }}
+postgres = {{ host = "{host}", database = "{self.db}", user = "postgres", password = "lab", {tls} }}
 {extra}
 """
-        self.memory, self.files = memory, files
+        self.memory, self.files, self.env = memory, files, env
 
     def start(self, wait_for="running"):
         sh("docker", "rm", "-f", self.name, check=False)
@@ -46,7 +47,8 @@ postgres = {{ host = "postgres", database = "{self.db}", user = "postgres", pass
         file.write_text(self.config)
         sh("docker", "run", "-d", "--name", self.name, "--network", f"{PROJECT}_default", "--memory", self.memory, "-p",
            f"127.0.0.1:{self.port}:8083", "-v", f"{file}:/etc/walferry.toml:ro",
-           *[x for f in self.files for x in ("-v", f"{f}:/{f.name}:ro")], IMAGE)
+           *[x for f in self.files for x in ("-v", f"{f}:/{f.name}:ro" if isinstance(f, pathlib.Path) else f)],
+           *[x for e in self.env for x in ("-e", e)], IMAGE)
         if wait_for:
             self.wait(wait_for)
         return self
@@ -85,8 +87,8 @@ def database(name, tables):
     sql(name, tables)
 
 
-def read(topic, committed=True):
-    c = Consumer({"bootstrap.servers": BROKER, "group.id": "edge", "log_level": 0, "enable.partition.eof": True,
+def read(topic, committed=True, broker=BROKER):
+    c = Consumer({"bootstrap.servers": broker, "group.id": "edge", "log_level": 0, "enable.partition.eof": True,
                   "fetch.message.max.bytes": 100_000_000, "fetch.max.bytes": 200_000_000, "receive.message.max.bytes": 300_000_000,
                   "isolation.level": "read_committed" if committed else "read_uncommitted"})
     c.assign([TopicPartition(topic, 0, 0)])
@@ -101,12 +103,12 @@ def read(topic, committed=True):
         out.append((wire.decode(m.key())[0], wire.decode(m.value())[0]))
 
 
-def arrives(topic, count, seconds=30):
+def arrives(topic, count, seconds=30, broker=BROKER):
     """Waits until `count` messages are there, and returns all."""
     got = []
 
     def enough():
-        got[:] = read(topic)
+        got[:] = read(topic, broker=broker)
         return len(got) >= count
     try:
         wait(f"{count} messages in {topic}", enough, seconds, 0.3)
@@ -338,16 +340,21 @@ def at_least_once():
     eq(len({k["id"] for k, _ in read("alo.public.t")}), 45001)
 
 
+def certificates(*names):
+    """Makes a CA and a certificate for each name, in the data folder of Postgres. Returns the CA's certificate."""
+    make = """cd /var/lib/postgresql/data && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj /CN=lab-ca 2>/dev/null &&
+        for n in NAMES; do openssl req -newkey rsa:2048 -nodes -keyout $n.key -out $n.csr -subj /CN=$n 2>/dev/null &&
+        printf "subjectAltName=DNS:$n\\nbasicConstraints=critical,CA:FALSE\\n" > $n.ext &&
+        openssl x509 -req -in $n.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile $n.ext -out $n.crt 2>/dev/null; done; chmod 600 *.key; cat ca.crt"""
+    return sh("docker", "exec", "-u", "postgres", f"{PROJECT}-postgres-1", "bash", "-c", make.replace("NAMES", " ".join(names)))
+
+
 @test
 def encrypted():
     """TLS to Postgres: a wrong or unknown certificate must be refused, on both connections."""
     database("tls", "create table t (id int primary key); insert into t values (1); create publication p for table t;")
-    make = """cd /var/lib/postgresql/data && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj /CN=lab-ca 2>/dev/null &&
-        for n in postgres other; do openssl req -newkey rsa:2048 -nodes -keyout $n.key -out $n.csr -subj /CN=$n 2>/dev/null &&
-        printf "subjectAltName=DNS:$n\\nbasicConstraints=critical,CA:FALSE\\n" > $n.ext &&
-        openssl x509 -req -in $n.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile $n.ext -out $n.crt 2>/dev/null; done; chmod 600 *.key; cat ca.crt"""
     ca = HERE / "run" / "ca.crt"
-    ca.write_text(sh("docker", "exec", "-u", "postgres", f"{PROJECT}-postgres-1", "bash", "-c", make))
+    ca.write_text(certificates("postgres", "other"))
 
     def serve(name):
         psql(f"alter system set ssl_cert_file = '{name}.crt'; alter system set ssl_key_file = '{name}.key'; alter system set ssl = on;")
@@ -370,6 +377,172 @@ def encrypted():
     finally:
         psql("alter system reset all")
         psql("select pg_reload_conf()")
+
+
+@test
+def encrypted_kafka():
+    """TLS and a password to Kafka. A bad certificate, host name or password is refused, and /status says why."""
+    run, box, port = HERE / "run", f"{PROJECT}-securekafka", 29192 + LAB
+    ca = run / "kafka-ca.crt"
+    ca.write_text(certificates("securekafka", "elsewhere"))
+    for name in ("securekafka", "elsewhere"):
+        (run / f"{name}.pem").write_text(sh("docker", "exec", f"{PROJECT}-postgres-1", "sh", "-c", f"cd /var/lib/postgresql/data && cat {name}.key {name}.crt"))
+    login = "org.apache.kafka.common.security.scram.ScramLoginModule required;"
+    env = {"HEAP_OPTS": "-Xms384m -Xmx384m", "NODE_ID": "1", "PROCESS_ROLES": "broker,controller", "CONTROLLER_QUORUM_VOTERS": "1@localhost:9093",
+           "LISTENERS": f"IN://:9092,CTL://:9093,TLS://:9094,LOGIN://:9095,WRONG://:9096,OUT://:{port}",
+           "ADVERTISED_LISTENERS": f"IN://localhost:9092,TLS://securekafka:9094,LOGIN://securekafka:9095,WRONG://securekafka:9096,OUT://127.0.0.1:{port}",
+           "LISTENER_SECURITY_PROTOCOL_MAP": "IN:PLAINTEXT,CTL:PLAINTEXT,OUT:PLAINTEXT,TLS:SSL,WRONG:SSL,LOGIN:SASL_SSL",
+           "INTER_BROKER_LISTENER_NAME": "IN", "CONTROLLER_LISTENER_NAMES": "CTL", "SSL_KEYSTORE_TYPE": "PEM", "SSL_KEYSTORE_LOCATION": "/securekafka.pem",
+           "LISTENER_NAME_WRONG_SSL_KEYSTORE_TYPE": "PEM", "LISTENER_NAME_WRONG_SSL_KEYSTORE_LOCATION": "/elsewhere.pem",
+           "SASL_ENABLED_MECHANISMS": "SCRAM-SHA-512", "LISTENER_NAME_LOGIN_SCRAM___SHA___512_SASL_JAAS_CONFIG": login,
+           "OFFSETS_TOPIC_REPLICATION_FACTOR": "1", "TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1", "TRANSACTION_STATE_LOG_MIN_ISR": "1"}
+    sh("docker", "run", "-d", "--name", box, "--network", f"{PROJECT}_default", "--network-alias", "securekafka", "-p", f"127.0.0.1:{port}:{port}",
+       *[x for k, v in env.items() for x in ("-e", f"KAFKA_{k}={v}")],
+       *[x for n in ("securekafka", "elsewhere") for x in ("-v", f"{run / n}.pem:/{n}.pem:ro")], "apache/kafka:4.1.1")
+    user = "/opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type users --entity-name cdc --add-config 'SCRAM-SHA-512=[password=right]'"
+    wait("the user in Kafka", lambda: "Completed" in sh("docker", "exec", box, "sh", "-c", user), 60, 1)
+    out = f"127.0.0.1:{port}"
+    trust = '"ssl.ca.location" = "/kafka-ca.crt"'
+    login = f'options = {{ "security.protocol" = "sasl_ssl", "sasl.mechanism" = "SCRAM-SHA-512", "sasl.username" = "cdc", {trust} }}\noptions_env = {{ "sasl.password" = "KAFKA_PASSWORD" }}'
+    plain = lambda more="": f'options = {{ "security.protocol" = "ssl"{more} }}'
+    tools = {}
+    for n, (name, brokers, top, files, variables) in enumerate([
+        ("ktls", "securekafka:9094", plain(", " + trust), [ca], []),
+        # Without a setting, the system's own certificates count.
+        ("ksystem", "securekafka:9094", plain(), [f"{ca}:/etc/ssl/certs/ca-certificates.crt:ro"], []),
+        ("klogin", "securekafka:9095", login, [ca], ["KAFKA_PASSWORD=right"]),
+        ("kunknown", "securekafka:9094", plain(), [], []),
+        ("khost", "securekafka:9096", plain(", " + trust), [ca], []),
+        ("kpassword", "securekafka:9095", login, [ca], ["KAFKA_PASSWORD=wrong"]),
+    ]):
+        database(name, "create table t (id int primary key); insert into t values (1); create publication p for table t;")
+        tools[name] = Tool(name, n, top=top, files=files, brokers=brokers, env=variables).start(None)
+    good = ["ktls", "ksystem", "klogin"]
+    for name in good:
+        tools[name].wait("running")
+        arrives(f"{name}.public.t", 1, broker=out)
+    # Kafka goes away in the middle and comes back: each row once.
+    for name in good:
+        sql(name, "insert into t select generate_series(2, 50000)")
+    sh("docker", "restart", "-t", "0", box)
+    for name in good:
+        sql(name, "insert into t values (0)")
+        wait(f"the last row of {name}", lambda: any(k["id"] == 0 for k, _ in read(f"{name}.public.t", broker=out)), 90, 1)
+        eq([k["id"] for k, _ in read(f"{name}.public.t", broker=out)], [*range(1, 50001), 0], name)
+    for name, why in [("kunknown", "certificate"), ("khost", "certificate"), ("kpassword", "authentication failed")]:
+        tools[name].wait("retrying", 100)
+        error = tools[name].status()["error"]
+        print(f"    {name}: {error}")
+        assert why in error.lower(), error
+        assert "right" not in tools[name].log() and "=wrong" not in tools[name].log(), "a password in the log"
+
+
+class Pair:
+    """A primary and a standby that keeps a copy of the slot. walferry connects to the name of the pair."""
+
+    def __init__(self, name, tables):
+        self.host, self.a, self.b = name, f"{PROJECT}-{name}-a", f"{PROJECT}-{name}-b"
+        run = lambda box, *more: sh("docker", "run", "-d", "--name", box, "--network", f"{PROJECT}_default", "-e", "POSTGRES_PASSWORD=lab", *more)
+        start = "postgres -c wal_level=logical -c hot_standby_feedback=on -c sync_replication_slots=on".split()
+        run(self.a, "--network-alias", name, "postgres:17", *start)
+        wait("the primary", lambda: sh("docker", "exec", self.a, "pg_isready", "-h", "127.0.0.1"), 60)
+        sh("docker", "exec", self.a, "bash", "-c", "echo 'host replication all all scram-sha-256' >> $PGDATA/pg_hba.conf")
+        self.sql(self.a, "select pg_reload_conf(); " + tables)
+        copy = (f"pg_basebackup -d 'host={self.a} user=postgres password=lab dbname=postgres' -D $PGDATA -R -C -S standby -c fast && "
+                f"chmod 700 $PGDATA && exec {' '.join(start)}")
+        run(self.b, "-u", "postgres", "--entrypoint", "bash", "postgres:17", "-c", copy)
+        wait("the standby", lambda: self.sql(self.b, "select status from pg_stat_wal_receiver") == "streaming", 60)
+
+    def sql(self, box, text, check=True):
+        return sh("docker", "exec", "-i", box, "psql", "-U", "postgres", "-qAtX", "-v", "ON_ERROR_STOP=1", stdin=text, check=check).strip()
+
+    def set(self, setting):
+        self.sql(self.a, f"alter system set {setting}")
+        self.sql(self.a, "select pg_reload_conf()")
+
+    def synced(self):
+        """The standby copies slots only now and then, and needs some activity on the primary for the first copy."""
+        def ready():
+            self.sql(self.a, "select pg_log_standby_snapshot()")
+            return self.sql(self.b, "select synced and not temporary and invalidation_reason is null from pg_replication_slots") == "t"
+        wait("the slot on the standby", ready, 90, 1)
+
+    def cut_off(self):
+        sh("docker", "network", "disconnect", f"{PROJECT}_default", self.b)
+
+    def fail_over(self):
+        sh("docker", "kill", "-s", "KILL", self.a)
+        self.sql(self.b, "select pg_promote()")
+        sh("docker", "network", "disconnect", f"{PROJECT}_default", self.b, check=False)
+        sh("docker", "network", "connect", "--alias", self.host, f"{PROJECT}_default", self.b)
+
+
+def failover_keeps_all():
+    """The primary dies under load. walferry goes on with the promoted standby, and Kafka has exactly its rows."""
+    pair = Pair("pairone", "create table t (id bigint generated always as identity primary key, v int); create publication p for table t;")
+    tool = Tool("pairone", 0, db="postgres", host="pairone", extra="").start()
+    eq(pair.sql(pair.a, "select failover from pg_replication_slots where slot_name = 'postgres'"), "t")
+    pair.synced()
+    pair.set("synchronized_standby_slots = 'standby'")  # Kafka never gets what the standby does not have
+    stop = threading.Event()
+
+    def load():
+        while not stop.is_set():
+            pair.sql(pair.a, "insert into t (v) select 0 from generate_series(1, 20); update t set v = v + 1 where id > (select max(id) - 5 from t)", check=False)
+    work = [threading.Thread(target=load) for _ in range(3)]
+    [w.start() for w in work]
+    time.sleep(5)
+    pair.fail_over()
+    stop.set()
+    [w.join() for w in work]
+    pair.sql(pair.b, "insert into t (v) values (-1)")
+    topic = "postgres.public.t"
+    wait("the last row", lambda: any(v["after"]["v"] == -1 for _, v in read(topic)), 90, 1)
+    got, rows = read(topic), dict(tuple(map(int, line.split("|"))) for line in pair.sql(pair.b, "select id, v from t").splitlines())
+    last = {k["id"]: v["after"]["v"] for k, v in got}
+    eq(len(last), len(rows))
+    eq(last, rows, "Kafka and the new primary")
+    created = [k["id"] for k, v in got if v["op"] == "c"]
+    eq(len(created), len(set(created)), "each row created once")
+    assert len(rows) > 100 and "a failover; the new primary has everything" in tool.log(), (len(rows), tool.log()[-1500:])
+    print(f"    {len(rows)} rows, {len(got)} messages")
+
+
+def failover_loses_changes():
+    """Kafka has rows that the promoted standby never got. The new primary then writes past our position, which hides the loss."""
+    pair = Pair("pairtwo", "create table t (id int primary key, v text); create publication p for table t;")
+    tool = Tool("pairtwo", 1, host="pairtwo", extra="")
+    tool.config = tool.config.replace('database = "pairtwo"', 'database = "postgres"')
+    tool.start()
+    pair.synced()
+    pair.cut_off()
+    pair.sql(pair.a, "insert into t select g, 'lost' from generate_series(1, 100) g")
+    arrives("pairtwo.public.t", 100)
+    tool.stop()
+    pair.fail_over()
+    pair.sql(pair.b, "insert into t select g, repeat('new', 100) from generate_series(1, 20000) g")
+    tool.start("stopped")
+    error = tool.status()["error"]
+    print(f"    {error}")
+    assert "it lost its newest changes in a failover" in error and "took over at" in error, error
+    eq(tool.get("/readyz")[0], 503)
+    eq(len(read("pairtwo.public.t")), 100, "nothing more was sent")
+
+
+@test
+def failover():
+    """A real standby is promoted: with everything that Kafka has, and without."""
+    problems = []
+
+    def run(case):
+        try:
+            case()
+        except Exception as e:
+            problems.append(f"{case.__name__}: {type(e).__name__}: {e}")
+    cases = [threading.Thread(target=run, args=(c,)) for c in (failover_keeps_all, failover_loses_changes)]
+    [c.start() for c in cases]
+    [c.join() for c in cases]
+    assert not problems, problems
 
 
 @test
@@ -465,7 +638,8 @@ def main():
                 print(f"FAILED  {t.__name__}: {type(e).__name__}: {str(e)[:1200]}", flush=True)
             for name in sh("docker", "ps", "-aq", "--filter", f"ancestor={IMAGE}", "--filter", f"name=^{PROJECT}-").split():
                 if failed > before:
-                    print("   ", "\n    ".join(sh("docker", "logs", "--tail", "4", name).splitlines())[-900:])
+                    p = subprocess.run(["docker", "logs", "--tail", "4", name], capture_output=True, text=True)
+                    print("   ", "\n    ".join((p.stdout + p.stderr).splitlines())[-900:])
                 sh("docker", "rm", "-f", name)
     finally:
         clean()

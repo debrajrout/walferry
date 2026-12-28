@@ -65,6 +65,22 @@ walferry's own defaults for the Kafka client, which you can change in `options`:
 
 Example: `options = { "compression.type" = "lz4" }` switches to lz4 and keeps the other defaults.
 
+### Encryption and login to Kafka
+
+Encrypted, with a user name and a password:
+
+```toml
+[kafka]
+brokers = "kafka.example.com:9095"
+options = { "security.protocol" = "sasl_ssl", "sasl.mechanism" = "SCRAM-SHA-512", "sasl.username" = "cdc" }
+options_env = { "sasl.password" = "KAFKA_PASSWORD" }
+```
+
+- For encryption without a login, use `"security.protocol" = "ssl"` alone.
+- walferry trusts the certificates of the system, and checks that the certificate matches the host. For your own
+  certificate authority, set `"ssl.ca.location"` to its PEM file.
+- If the certificate or the password is wrong, `/status` shows the reason after about a minute.
+
 ## `[schema_registry]` (only for `encoding = "avro"`)
 
 Needed only when a pipeline has `encoding = "avro"`. Write it after `[kafka]`. There is one per file.

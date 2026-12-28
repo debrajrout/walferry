@@ -6,10 +6,10 @@ In this order. Items move when a test shows they are done, not on a date.
 
 - [x] Streaming, backfill, exactly-once delivery, JSON
 - [x] Avro and a schema registry
-- [ ] 1,000 random stops in one test run, with nothing lost or wrong
+- [x] 1,000 random stops in one test run, with nothing lost or wrong
 - [ ] Real values for large columns that an update did not touch, without `REPLICA IDENTITY FULL`
-- [ ] A test with an encrypted Kafka connection, and encryption in the default build
-- [ ] A test of a Postgres failover to a standby
+- [x] A test with an encrypted Kafka connection, and encryption in the default build
+- [x] A test of a Postgres failover to a standby
 - [x] Two million rows in one transaction with a slow Kafka, in 128 MB of memory
 - [ ] A run of several days under load
 - [ ] Signed images and binaries
