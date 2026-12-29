@@ -14,7 +14,7 @@ The checker is a separate Python program. It shares no code with the connector.
 | `edge.py` | 16 special cases, one after the other on one stack. |
 | `same.py` | Checks that walferry and Debezium write the same message for the same change. With `--avro` it compares Avro messages and their schemas. With `--theirs` it prints only what Debezium sends. |
 | `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. Its `mix` lab runs with Avro. |
-| `soak.py` | One walferry under steady load for days, with a crash now and then. Each minute it compares what arrived, and it watches memory and disk. |
+| `soak.py` | One walferry under steady load for days, with a crash now and then. After each minute of work it compares what arrived, and it watches memory and disk. |
 | `wire.py` | Helper for the other scripts: reads and decodes Kafka messages, JSON or Avro. An Avro message names its schema by number. |
 | `test_check.py` | Tests of the checker itself. It must catch each kind of damage. |
 | `compare.py`, `history.py`, `values.py` | Helpers: the expected history, the comparison and the value reading. |
@@ -92,13 +92,13 @@ failed run goes to `run/`.
 The other tests start fresh each time. This one keeps the same servers and the same walferry for days, to find what only
 time shows: a slow leak, a disk that fills up, a slot that stops moving.
 
-It works in rounds of one minute. Then the work pauses for some seconds, and every change of that round is compared with
+It works in rounds of one minute. Then the work pauses for about 25 seconds, and every change of that round is compared with
 Postgres, as in `crash.py`, for readers of committed rows. It also compares the whole table. The test stops at the first
 difference and leaves the servers up, to look at them.
 About every six hours it kills or stops walferry, or kills Postgres or Kafka.
 
-At the end it compares the last quarter of the run with the second one. The test fails if memory, disk use or the log that
-Postgres keeps for walferry went on growing.
+At the end it compares the last quarter of the run with the second one. The test fails if disk use or the log that Postgres
+keeps for walferry went on growing. For memory it looks at the longest stretch without a new start of walferry.
 
 ```sh
 export WALFERRY_IMAGE=ghcr.io/debrajrout/walferry:0.1.0-rc.1

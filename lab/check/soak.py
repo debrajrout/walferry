@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One walferry under steady load for days, with a crash now and then.
 
-Work runs in rounds. At the end of a round the work pauses for some seconds, and everything that Kafka got in the
+Work runs in rounds. At the end of a round the work pauses, and everything that Kafka got in the
 round is compared with Postgres, change by change. So nothing has to be kept for days. It stops at the first difference.
 At the end, memory, disk and the Postgres log must not have kept growing. Each round is a line in lab/check/run/soak.jsonl
 """
@@ -82,6 +82,12 @@ def grew(values, slack):
     return late > early * 1.25 + slack
 
 
+def longest(values, starts):
+    """The longest stretch without a new start of walferry. A new start frees all memory, and would hide a leak."""
+    edges = [0, *starts, len(values)]
+    return max((values[a:b] for a, b in zip(edges, edges[1:])), key=len)
+
+
 def interrupt(tool, kind):
     if kind in ("postgres", "kafka"):
         crash_server(kind)
@@ -123,7 +129,7 @@ def main():
     print(f"soak test of {image}: {a.hours:g} hours, about {a.rate} changes per second, seed {seed}", flush=True)
 
     load, types, table, seen = Load(a.rate, seed), {}, {}, collections.defaultdict(list)
-    total, stops, number, problem = 0, collections.Counter(), 0, None
+    total, stops, number, problem, starts = 0, collections.Counter(), 0, None, []
     began = time.time()
     crash_at = began + a.stop_every * 60 * rnd.uniform(.5, 1.5) if a.stop_every else float("inf")
     try:
@@ -159,6 +165,8 @@ def main():
                 problem = {"round": number, **res, "table": tables}
             total += res["changes"]
             stops.update(happened)
+            if {"kill", "stop"} & set(happened):
+                starts.append(len(seen["memory_mb"]))
             for k in WATCHED:
                 seen[k].append(numbers[k])
             minutes = int(time.time() - began) // 60
@@ -171,7 +179,7 @@ def main():
         print("stopped by hand", flush=True)
     except Exception as e:
         problem = {"round": number, "error": repr(e)}
-    grown = [k for k, slack in WATCHED.items() if grew(seen[k], slack)]
+    grown = [k for k, slack in WATCHED.items() if grew(longest(seen[k], starts) if k == "memory_mb" else seen[k], slack)]
     ok = not problem and not grown and number > 0
     print(json.dumps({"ok": ok, "image": image, "hours": round((time.time() - began) / 3600, 2), "rounds": number, "changes": total,
                       "stops": dict(stops), "seed": seed, "kept_growing": grown, "problem": problem,

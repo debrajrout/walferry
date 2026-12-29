@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A test that keeps one walferry under load for days and checks every change: `lab/check/soak.py`.
+
 ## 0.1.0-rc.1
 
 A trial version, to test how releases are made. Do not use it for anything important.

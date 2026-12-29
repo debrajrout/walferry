@@ -2,7 +2,7 @@
 import random, unittest
 from compare import compare, compare_tables, final_state
 from history import UNCHANGED, Change, parse
-from soak import grew
+from soak import grew, longest
 from values import from_debezium, from_postgres
 
 K = {"public.t": ["id"]}
@@ -185,6 +185,11 @@ class Growth(unittest.TestCase):
     def test_steady_is_fine(self):
         self.assertFalse(grew([30, 45, 33, 38] * 25, 15))
         self.assertFalse(grew([5 * n for n in range(20)] + [100] * 80, 15))
+
+    def test_a_restart_does_not_hide_a_leak(self):
+        memory = [30 + n for n in range(100)] + [30 + n for n in range(60)]
+        self.assertFalse(grew(memory, 15))
+        self.assertTrue(grew(longest(memory, [100]), 15))
 
     def test_too_short_to_say(self):
         self.assertFalse(grew([1, 100, 1000], 15))

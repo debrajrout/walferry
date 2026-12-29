@@ -41,6 +41,15 @@ stops and crashes and 14.5 million changes, nothing was lost or wrong, and reade
 got each change exactly once. That run was on 28 December 2026, on the build before encryption, failover and reading large
 values were added; later builds passed shorter runs. [Run it yourself](lab/check/README.md), against walferry or against Debezium.
 
+The next test keeps one walferry under load for days. This is the real output of its first trial, one hour on a laptop:
+2,993,595 changes, 6 crashes of Postgres, Kafka and walferry, 0 differences. The highest memory measured was 53 MB.
+The run of several days is the last step before 0.1.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/soak.png">
+  <img src="docs/images/soak.gif" width="100%" alt="Output of the test, one line after another. Every line says ok, with the number of changes checked, the memory of walferry, and which server was killed.">
+</picture>
+
 ## Keeps what Debezium loses
 
 | In Postgres | Debezium 3.8.0 sends | walferry sends |

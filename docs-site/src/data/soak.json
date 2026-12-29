@@ -1,0 +1,82 @@
+{
+ "lines": [
+  "soak test of ghcr.io/debrajrout/walferry:0.1.0-rc.1: 1 hours, about 1000 changes per second, seed 927900",
+  "  0:01  ok   69,874 changes checked         69,874 in total  memory  31.6 MB",
+  "  0:02  ok   64,812 changes checked        134,686 in total  memory  32.9 MB",
+  "  0:04  ok   72,796 changes checked        207,482 in total  memory  30.7 MB",
+  "  0:05  ok   70,231 changes checked        277,713 in total  memory  33.6 MB",
+  "  0:07  ok   73,154 changes checked        350,867 in total  memory  31.9 MB",
+  "  0:08  ok   72,389 changes checked        423,256 in total  memory  37.1 MB",
+  "  0:10  ok   72,899 changes checked        496,155 in total  memory  36.5 MB",
+  "  0:11  ok   71,330 changes checked        567,485 in total  memory  40.0 MB  Postgres killed",
+  "  0:13  ok   72,494 changes checked        639,979 in total  memory  43.8 MB",
+  "  0:14  ok   29,202 changes checked        669,181 in total  memory  41.2 MB",
+  "  0:16  ok   72,641 changes checked        741,822 in total  memory  43.6 MB",
+  "  0:17  ok   72,461 changes checked        814,283 in total  memory  42.5 MB",
+  "  0:18  ok   72,776 changes checked        887,059 in total  memory  41.9 MB",
+  "  0:20  ok   73,004 changes checked        960,063 in total  memory  43.2 MB",
+  "  0:21  ok   72,415 changes checked      1,032,478 in total  memory  42.5 MB",
+  "  0:23  ok   72,132 changes checked      1,104,610 in total  memory  46.7 MB  Kafka killed",
+  "  0:24  ok   72,581 changes checked      1,177,191 in total  memory  47.5 MB",
+  "  0:26  ok   72,685 changes checked      1,249,876 in total  memory  49.4 MB",
+  "  0:27  ok   73,420 changes checked      1,323,296 in total  memory  46.8 MB",
+  "  0:29  ok   72,809 changes checked      1,396,105 in total  memory  45.9 MB",
+  "  0:30  ok   72,310 changes checked      1,468,415 in total  memory  46.4 MB",
+  "  0:32  ok   72,009 changes checked      1,540,424 in total  memory  46.8 MB",
+  "  0:33  ok   72,043 changes checked      1,612,467 in total  memory  46.7 MB",
+  "  0:34  ok   72,695 changes checked      1,685,162 in total  memory  39.2 MB  walferry killed",
+  "  0:36  ok   72,979 changes checked      1,758,141 in total  memory  38.4 MB",
+  "  0:37  ok   72,234 changes checked      1,830,375 in total  memory  36.9 MB",
+  "  0:39  ok   73,792 changes checked      1,904,167 in total  memory  35.2 MB",
+  "  0:40  ok   73,947 changes checked      1,978,114 in total  memory  35.5 MB",
+  "  0:42  ok   72,731 changes checked      2,050,845 in total  memory  46.5 MB",
+  "  0:43  ok   72,569 changes checked      2,123,414 in total  memory  47.9 MB",
+  "  0:45  ok   72,136 changes checked      2,195,550 in total  memory  45.7 MB  Postgres killed",
+  "  0:46  ok   73,106 changes checked      2,268,656 in total  memory  49.5 MB",
+  "  0:48  ok   72,861 changes checked      2,341,517 in total  memory  47.6 MB",
+  "  0:49  ok   72,271 changes checked      2,413,788 in total  memory  45.8 MB",
+  "  0:50  ok   72,433 changes checked      2,486,221 in total  memory  48.0 MB",
+  "  0:52  ok   72,213 changes checked      2,558,434 in total  memory  46.4 MB",
+  "  0:54  ok   72,155 changes checked      2,630,589 in total  memory  49.0 MB  Kafka killed",
+  "  0:55  ok   72,621 changes checked      2,703,210 in total  memory  48.1 MB",
+  "  0:56  ok   73,729 changes checked      2,776,939 in total  memory  47.5 MB",
+  "  0:58  ok   72,457 changes checked      2,849,396 in total  memory  49.7 MB",
+  "  0:59  ok   72,250 changes checked      2,921,646 in total  memory  49.8 MB",
+  "  1:01  ok   71,949 changes checked      2,993,595 in total  memory  53.0 MB  Kafka killed"
+ ],
+ "result": {
+  "ok": true,
+  "image": "ghcr.io/debrajrout/walferry:0.1.0-rc.1",
+  "hours": 1.02,
+  "rounds": 42,
+  "changes": 2993595,
+  "stops": {
+   "postgres": 2,
+   "kafka": 3,
+   "kill": 1
+  },
+  "seed": 927900,
+  "kept_growing": [],
+  "problem": null,
+  "memory_mb": {
+   "middle": 45.75,
+   "highest": 53,
+   "last": 53
+  },
+  "wal_kept_mb": {
+   "middle": 20.5,
+   "highest": 78,
+   "last": 13
+  },
+  "postgres_disk_mb": {
+   "middle": 437.5,
+   "highest": 460,
+   "last": 425
+  },
+  "kafka_disk_mb": {
+   "middle": 113.5,
+   "highest": 221,
+   "last": 221
+  }
+ }
+}
