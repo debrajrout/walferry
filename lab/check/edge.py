@@ -580,9 +580,32 @@ def failover_loses_changes():
     eq(len(read("pairtwo.public.t")), 100, "nothing more was sent")
 
 
+def failover_without_slot():
+    """The standby never copied the slot. walferry must not make a new one by itself, because that would skip changes."""
+    pair = Pair("pairthree", "create table t (id int primary key); create publication p for table t;")
+    pair.sql(pair.b, "alter system set sync_replication_slots = off")
+    pair.sql(pair.b, "select pg_reload_conf()")
+    tool = Tool("pairthree", 2, host="pairthree", extra="")
+    tool.config = tool.config.replace('database = "pairthree"', 'database = "postgres"')
+    tool.start()
+    pair.sql(pair.a, "insert into t select generate_series(1, 100)")
+    arrives("pairthree.public.t", 100)
+    wait("the rows on the standby", lambda: pair.sql(pair.b, "select count(*) from t") == "100", 30)
+    eq(pair.sql(pair.b, "select count(*) from pg_replication_slots"), "0", "slots on the standby")
+    pair.fail_over()
+    pair.sql(pair.b, "insert into t values (101)")
+    tool.wait("stopped", 90)
+    error = tool.status()["error"]
+    print(f"    {error}")
+    assert "is gone" in error, error
+    eq(tool.get("/readyz")[0], 503)
+    eq(pair.sql(pair.b, "select count(*) from pg_replication_slots"), "0", "slots on the new primary")
+    eq(len(read("pairthree.public.t")), 100, "nothing more was sent")
+
+
 @test
 def failover():
-    """A real standby is promoted: with everything that Kafka has, and without."""
+    """A real standby is promoted: with everything that Kafka has, without it, and without a copy of the slot."""
     problems = []
 
     def run(case):
@@ -590,7 +613,7 @@ def failover():
             case()
         except Exception as e:
             problems.append(f"{case.__name__}: {type(e).__name__}: {e}")
-    cases = [threading.Thread(target=run, args=(c,)) for c in (failover_keeps_all, failover_loses_changes)]
+    cases = [threading.Thread(target=run, args=(c,)) for c in (failover_keeps_all, failover_loses_changes, failover_without_slot)]
     [c.start() for c in cases]
     [c.join() for c in cases]
     assert not problems, problems

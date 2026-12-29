@@ -65,7 +65,8 @@ Odd situations, one after the other. Run all, or name the cases you want.
   restarts. An unknown certificate, a wrong host name and a wrong password are refused, and `/status` says why.
 - `failover`: a real standby is promoted. Once under load, when it has everything that Kafka has: walferry goes on and
   Kafka holds exactly the rows of the new primary. Once when Kafka has more: walferry stops, even though the new
-  primary has already written past the old position.
+  primary has already written past the old position. Once when the standby never copied the slot: walferry stops and
+  does not make a new slot by itself, because that would skip changes.
 - `odd_names`: spaces, quotes, dashes and non-ASCII letters in schema, table and column names. The topic for
   `"Order Lines"` is `Order_Lines`.
 - `text_keys`: a table keyed by text, number and uuid, with tricky sort orders, `NaN` and `Infinity`. The
