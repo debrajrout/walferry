@@ -491,10 +491,10 @@ def encrypted_kafka():
 class Pair:
     """A primary and a standby that keeps a copy of the slot. walferry connects to the name of the pair."""
 
-    def __init__(self, name, tables):
+    def __init__(self, name, tables, copy_slots="on"):
         self.host, self.a, self.b = name, f"{PROJECT}-{name}-a", f"{PROJECT}-{name}-b"
         run = lambda box, *more: sh("docker", "run", "-d", "--name", box, "--network", f"{PROJECT}_default", "-e", "POSTGRES_PASSWORD=lab", *more)
-        start = "postgres -c wal_level=logical -c hot_standby_feedback=on -c sync_replication_slots=on".split()
+        start = f"postgres -c wal_level=logical -c hot_standby_feedback=on -c sync_replication_slots={copy_slots}".split()
         run(self.a, "--network-alias", name, "postgres:17", *start)
         wait("the primary", lambda: sh("docker", "exec", self.a, "pg_isready", "-h", "127.0.0.1"), 60)
         sh("docker", "exec", self.a, "bash", "-c", "echo 'host replication all all scram-sha-256' >> $PGDATA/pg_hba.conf")
@@ -582,9 +582,8 @@ def failover_loses_changes():
 
 def failover_without_slot():
     """The standby never copied the slot. walferry must not make a new one by itself, because that would skip changes."""
-    pair = Pair("pairthree", "create table t (id int primary key); create publication p for table t;")
-    pair.sql(pair.b, "alter system set sync_replication_slots = off")
-    pair.sql(pair.b, "select pg_reload_conf()")
+    pair = Pair("pairthree", "create table t (id int primary key); create publication p for table t;", copy_slots="off")
+    eq(pair.sql(pair.b, "show sync_replication_slots"), "off")
     tool = Tool("pairthree", 2, host="pairthree", extra="")
     tool.config = tool.config.replace('database = "pairthree"', 'database = "postgres"')
     tool.start()
