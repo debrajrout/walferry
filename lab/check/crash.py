@@ -346,7 +346,7 @@ def main():
                 once["stops_while_copying"] = busy
             # A run in which nothing was interrupted proves nothing.
             if a.stops and "kill" in stopped and not (busy if copied else res["repeated"]):
-                raise RuntimeError(f"the test is not valid: no kill interrupted anything: {res}")
+                raise RuntimeError(f"the test is not valid: no kill interrupted anything (seed {seed}, stops {stopped}): {res}")
         ways = {w: stopped.count(w) for w in dict.fromkeys(stopped)}
         res = {"tool": tool.name, "scenario": a.scenario, "avro": a.avro, "large": a.large, "ok": ok, "seed": seed, "stopped": ways, **res, **once}
     except Exception:

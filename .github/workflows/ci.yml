@@ -38,9 +38,9 @@ jobs:
           - same.py
           - same.py --avro
           - crash.py copy --how kill --stops 6
-          - crash.py mix --servers --stops 8
-          - crash.py mix --avro --servers --stops 8
-          - crash.py mix --large --servers --stops 8
+          - crash.py mix --servers --stops 12 --cpus 0.2
+          - crash.py mix --avro --servers --stops 12 --cpus 0.2
+          - crash.py mix --large --servers --stops 12 --cpus 0.2
           - crash.py fill --servers --stops 5
     steps:
       - uses: actions/checkout@v7
