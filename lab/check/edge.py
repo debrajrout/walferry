@@ -16,6 +16,10 @@ def test(fn):
     return fn
 
 
+RUN = HERE / "run" / PROJECT  # each lab has its own, so that labs can run side by side
+RUN.mkdir(parents=True, exist_ok=True)
+
+
 class Tool:
     """One walferry container, for one pipeline with its own database."""
 
@@ -42,8 +46,7 @@ postgres = {{ host = "{host}", database = "{self.db}", user = "postgres", passwo
 
     def start(self, wait_for="running"):
         sh("docker", "rm", "-f", self.name, check=False)
-        file = HERE / "run" / f"{self.name}.toml"
-        file.parent.mkdir(exist_ok=True)
+        file = RUN / f"{self.name}.toml"
         file.write_text(self.config)
         sh("docker", "run", "-d", "--name", self.name, "--network", f"{PROJECT}_default", "--memory", self.memory, "-p",
            f"127.0.0.1:{self.port}:8083", "-v", f"{file}:/etc/walferry.toml:ro",
@@ -67,7 +70,13 @@ postgres = {{ host = "{host}", database = "{self.db}", user = "postgres", passwo
         wait(f"{self.name} to be {phase}", lambda: self.status()["phase"] == phase, seconds)
 
     def copied(self):
-        wait("the copy", lambda: all(t["status"] == "done" for t in self.status()["tables"].values()), 60)
+        """Rows written before the first copy ends arrive twice: from the copy and from the stream. Tests that count
+        messages wait for this first, also when the tables are empty."""
+        def done():
+            tables = self.status()["tables"].values()
+            return tables and all(t["status"] == "done" for t in tables)
+        wait("the copy", done, 60)
+        return self
 
     def stop(self):
         sh("docker", "stop", "-t", "20", self.name)
@@ -153,7 +162,7 @@ def reset():
     database("again", "create table t (id int primary key); create publication p for table t; insert into t select generate_series(1, 50);")
     tool = Tool("again").start()
     tool.copied()
-    run = lambda: sh("docker", "run", "--rm", "--network", f"{PROJECT}_default", "-v", f"{HERE / 'run' / tool.name}.toml:/etc/walferry.toml:ro",
+    run = lambda: sh("docker", "run", "--rm", "--network", f"{PROJECT}_default", "-v", f"{RUN / tool.name}.toml:/etc/walferry.toml:ro",
                      IMAGE, "reset", "/etc/walferry.toml", "again", check=False)
     assert "stop it first" in run(), "reset of a running pipeline"
     tool.stop()
@@ -169,7 +178,7 @@ def reset():
 def second_instance():
     """Two at once: the second waits. If the first hangs, the second takes over and the first can write nothing more."""
     database("twins", "create table t (id int primary key); create publication p for table t;")
-    a, b = Tool("twins", 0).start(), Tool("twins", 1)
+    a, b = Tool("twins", 0).start().copied(), Tool("twins", 1)
     b.start("retrying")
     assert "another walferry" in b.status()["error"], b.status()
     sql("twins", "insert into t select generate_series(1, 10)")
@@ -190,7 +199,7 @@ def second_instance():
 @test
 def altered_tables():
     database("ddl", "create table t (id int primary key, a text, b int); create publication p for table t;")
-    Tool("ddl").start()
+    Tool("ddl").start().copied()
     sql("ddl", """insert into t values (1, 'x', 1);
         alter table t add c numeric(6,2) default 1.5; insert into t values (2, 'x', 1, 2.25);
         alter table t drop b; insert into t values (3, 'x', 3.5);
@@ -283,7 +292,7 @@ def quiet_table_busy_server():
 def large_rows():
     database("large", "create table t (id int primary key, a text, b text); alter table t alter a set storage external; create publication p for table t;"
                       "insert into t select g, repeat('a', 20000000), 'x' from generate_series(1, 4) g;")
-    Tool("large").start()
+    Tool("large").start().copied()
     sql("large", "insert into t values (5, repeat('b', 30000000), 'x'); update t set b = 'y' where id = 5")
     got = arrives("large.public.t", 6, 60)
     eq([len(v["after"]["a"]) for _, v in got], [20_000_000] * 4 + [30_000_000, len("__debezium_unavailable_value")])
@@ -298,7 +307,7 @@ def large_values_read():
         create table gone (id int primary key, s int, big text); alter table gone alter big set storage external;
         create table huge (id int primary key, s int, big text); alter table huge alter big set storage external;
         create publication p for table t, gone, huge;""")
-    tool = Tool("lread", extra='large_values = "read"').start()
+    tool = Tool("lread", extra='large_values = "read"').start().copied()
     row = """insert into t select g, 'new', repeat('a', 9000), decode(repeat('ab', 9000), 'hex'), to_jsonb(repeat('j', 9000)), array[repeat('l', 9000), null], 'pad'"""
     sql("lread", f"{row} from generate_series(1, 5000) g; insert into gone select g, 0, repeat('g', 9000) from generate_series(1, 20) g;"
                  "insert into huge select g, 0, repeat(g::text, 5000000) from generate_series(1, 9) g;")
@@ -344,7 +353,7 @@ def large_values_read():
 def huge_transaction():
     """2 million rows in one transaction and a slow Kafka, in 128 MB of memory."""
     database("huge", "create table t (id int primary key, a text); create publication p for table t;")
-    tool = Tool("huge", memory="128m").start()
+    tool = Tool("huge", memory="128m").start().copied()
     kafka = f"{PROJECT}-kafka-1"
     sh("docker", "update", "--cpus", "0.5", kafka)
     try:
@@ -404,7 +413,7 @@ def certificates(*names):
 def encrypted():
     """TLS to Postgres: a wrong or unknown certificate must be refused, on both connections."""
     database("tls", "create table t (id int primary key); insert into t values (1); create publication p for table t;")
-    ca = HERE / "run" / "ca.crt"
+    ca = RUN / "ca.crt"
     ca.write_text(certificates("postgres", "other"))
 
     def serve(name):
@@ -433,7 +442,7 @@ def encrypted():
 @test
 def encrypted_kafka():
     """TLS and a password to Kafka. A bad certificate, host name or password is refused, and /status says why."""
-    run, box, port = HERE / "run", f"{PROJECT}-securekafka", 29192 + LAB
+    run, box, port = RUN, f"{PROJECT}-securekafka", 29192 + LAB
     ca = run / "kafka-ca.crt"
     ca.write_text(certificates("securekafka", "elsewhere"))
     for name in ("securekafka", "elsewhere"):
@@ -564,7 +573,7 @@ def failover_loses_changes():
     pair = Pair("pairtwo", "create table t (id int primary key, v text); create publication p for table t;")
     tool = Tool("pairtwo", 1, host="pairtwo", extra="")
     tool.config = tool.config.replace('database = "pairtwo"', 'database = "postgres"')
-    tool.start()
+    tool.start().copied()
     pair.synced()
     pair.cut_off()
     pair.sql(pair.a, "insert into t select g, 'lost' from generate_series(1, 100) g")
@@ -586,7 +595,7 @@ def failover_without_slot():
     eq(pair.sql(pair.b, "show sync_replication_slots"), "off")
     tool = Tool("pairthree", 2, host="pairthree", extra="")
     tool.config = tool.config.replace('database = "pairthree"', 'database = "postgres"')
-    tool.start()
+    tool.start().copied()
     pair.sql(pair.a, "insert into t select generate_series(1, 100)")
     arrives("pairthree.public.t", 100)
     wait("the rows on the standby", lambda: pair.sql(pair.b, "select count(*) from t") == "100", 30)
