@@ -22,7 +22,7 @@ futures-util = { version = "0.3", default-features = false }
 itoa = "1"
 memchr = "2"
 pgwire-replication = { version = "0.6", default-features = false, features = ["tls-rustls", "scram"] }
-rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio", "tracing", "zstd"] }
+rdkafka = { version = "0.40", default-features = false, features = ["libz-static", "tokio", "tracing", "zstd"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,0 +1,91 @@
+# A tag such as v0.1.0 builds, tests, signs and pushes, and prepares a draft release. A person publishes the draft.
+# Without a tag it is a rehearsal: it builds and tests the same files, and pushes and signs nothing.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [Dockerfile, .dockerignore, release/**, .github/workflows/release.yml]
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "release-${{ github.ref }}", cancel-in-progress: false }
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-rehearsal' }}
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: release/notes.sh "$VERSION"
+        if: github.ref_type == 'tag'
+      - run: |
+          docker build -q --provenance=false -t "walferry:$ARCH" --label "org.opencontainers.image.version=${VERSION#v}" --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          release/pack.sh "walferry:$ARCH" "${VERSION#v}" "$ARCH" dist
+          release/systems.sh dist/*.tar.gz
+          docker save "walferry:$ARCH" | gzip -1 > "image-$ARCH.tar.gz"
+        env: { ARCH: "${{ matrix.arch }}" }
+      - uses: actions/upload-artifact@v7
+        with: { name: "image-${{ matrix.arch }}", path: "image-${{ matrix.arch }}.tar.gz", retention-days: 1, compression-level: 0 }
+      - uses: actions/upload-artifact@v7
+        with: { name: "program-${{ matrix.arch }}", path: dist/*.tar.gz, retention-days: 7, compression-level: 0 }
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        run:
+          - edge.py
+          - crash.py mix --servers --stops 20 --cpus 0.2
+          - crash.py mix --avro --servers --stops 20 --cpus 0.2
+          - crash.py mix --large --servers --stops 20 --cpus 0.2
+          - crash.py fill --servers --stops 10
+          - crash.py copy --how kill --stops 10
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env: { WALFERRY_IMAGE: "walferry:${{ matrix.arch }}" }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { name: "image-${{ matrix.arch }}" }
+      - run: docker load -i image-*.tar.gz
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -r lab/requirements.txt
+      - run: .venv/bin/python lab/check/${{ matrix.run }}
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: { contents: write, packages: write, id-token: write, attestations: write }
+    env: { GH_TOKEN: "${{ github.token }}", REPO: "ghcr.io/${{ github.repository }}" }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { path: files, merge-multiple: true }
+      - id: push
+        run: |
+          for file in files/image-*.tar.gz; do docker load -i "$file"; done
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          digest=$(release/push.sh "$REPO" "${VERSION#v}") # on its own line, so that a failure stops the job
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          cd files && sha256sum walferry-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest@v4
+        with: { subject-name: "${{ env.REPO }}", subject-digest: "${{ steps.push.outputs.digest }}", push-to-registry: true, create-storage-record: false }
+      - uses: actions/attest@v4
+        with: { subject-checksums: files/SHA256SUMS }
+      - run: |
+          gh attestation verify "oci://$REPO@$DIGEST" --repo "$GITHUB_REPOSITORY"
+          for file in files/walferry-*.tar.gz; do gh attestation verify "$file" --repo "$GITHUB_REPOSITORY"; done
+          release/notes.sh "$VERSION" > notes.md
+          printf '\nImage: `%s:%s`\nDigest: `%s`\n' "$REPO" "${VERSION#v}" "$DIGEST" >> notes.md
+          gh release create "$VERSION" --draft --verify-tag --title "walferry ${VERSION#v}" --notes-file notes.md files/walferry-*.tar.gz files/SHA256SUMS
+        env: { DIGEST: "${{ steps.push.outputs.digest }}" }

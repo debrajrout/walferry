@@ -42,7 +42,7 @@ Postgres --WAL--> [reader] -> [decoder] -> [encoder] -> [Kafka producer] --> Kaf
 | 3. Backfill | Chunks, resume, partitions, large values, schema changes | Known backfill bugs of other tools all pass as tests | Done |
 | 4. Drop-in | Debezium-compatible output | Same messages as Debezium for the same changes, apart from listed fields | Done for JSON and Avro |
 | 5. Hardening | Failover, slot loss, broker outage, 7-day run, fuzzing | No open data bug | Partly |
-| 6. Release | Docs, repeatable benchmark, signed images | v0.1 | Not started |
+| 6. Release | Docs, repeatable benchmark, signed images | v0.1 | In progress |
 
 Results of the checks and the benchmark are in [lab/check/README.md](../lab/check/README.md) and
 [lab/baseline/README.md](../lab/baseline/README.md).

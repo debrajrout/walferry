@@ -4,3 +4,5 @@
 !rust-toolchain.toml
 !crates
 !.cargo
+!LICENSE
+!release/licenses.py
