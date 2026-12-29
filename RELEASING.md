@@ -14,7 +14,7 @@ Only trial versions such as `0.1.0-rc.1` exist so far. This page is for the main
 
 3. The [release workflow](.github/workflows/release.yml) builds for amd64 and arm64, runs the crash and edge-case tests
    on both, pushes the image, signs everything, and makes a **draft** release.
-4. Read the draft on GitHub and publish it.
+4. Read the draft on GitHub and publish it. The image is public as soon as the workflow has pushed it, before that.
 
 The tested image is the one that is pushed, and the program in the download comes out of that same image. A version
 with a dash, such as `0.1.0-rc.1`, is marked as a pre-release. A version is never replaced: if something is wrong, make a new one.

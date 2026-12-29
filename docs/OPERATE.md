@@ -1,7 +1,7 @@
 # Run it in production
 
-> **Not released yet.** walferry is version 0.1.0. It has never been used in production. This page describes how
-> to run it once it is released. Do not use it for anything important yet. The release checklist is in
+> **Only a trial version is out** (`0.1.0-rc.1`). It has never been used in production. This page describes how
+> to run it once 0.1 is released. Do not use it for anything important yet. The release checklist is in
 > [PLAN.md](PLAN.md) (phase 6) and [ROADMAP.md](../ROADMAP.md).
 
 This page is for the person who runs walferry. For the settings, see [CONFIG.md](CONFIG.md). For how the

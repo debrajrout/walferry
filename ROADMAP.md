@@ -12,7 +12,7 @@ In this order. Items move when a test shows they are done, not on a date.
 - [x] A test of a Postgres failover to a standby
 - [x] Two million rows in one transaction with a slow Kafka, in 128 MB of memory
 - [ ] A run of several days under load
-- [ ] Signed images and binaries
+- [x] Signed images and binaries
 
 ## Later
 

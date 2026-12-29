@@ -35,11 +35,10 @@ From the [ROADMAP](../ROADMAP.md):
 ## What is not done yet
 
 - A run of several days under load.
-- Signed images and binaries.
 - `TRUNCATE` messages. Today they are only counted and logged.
 - PostGIS types in Debezium's shape. Today they come as text.
 - Protobuf.
-- The first release, v0.1. It is not released, and it has never been used in production.
+- The first real release, v0.1. Only a trial version is out, and it has never been used in production.
 
 ## What it is not
 

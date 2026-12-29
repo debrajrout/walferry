@@ -6,7 +6,8 @@ connector, so tools that read Debezium topics can read walferry's topics too.
 
 **[Docs and numbers](https://debrajrout.github.io/walferry/)**
 
-**Status: version 0.1.0, not released, never used in production.** The connector works in its tests.
+**Status: only a [trial version](https://github.com/debrajrout/walferry/releases) (`0.1.0-rc.1`) is out, and it has never been used in production.**
+The connector works in its tests.
 Do not use it for anything important yet.
 
 ## Why walferry
@@ -89,14 +90,15 @@ cd examples/quickstart && docker compose up -d --build
    walferry reset config.toml shop
    ```
 
-The repository has a `Dockerfile`. Build it, then mount the config file at `/etc/walferry.toml`. Inside a
+There is an image for amd64 and arm64. Mount the config file at `/etc/walferry.toml`. Inside a
 container the default address `127.0.0.1` cannot be reached from outside, so set
 `[http] listen = "0.0.0.0:8080"` in that config:
 
 ```sh
-docker build -t walferry:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.toml:/etc/walferry.toml:ro" walferry:dev
+docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.toml:/etc/walferry.toml:ro" ghcr.io/debrajrout/walferry:0.1.0-rc.1
 ```
+
+To build it yourself, run `docker build -t walferry:dev .` and use `walferry:dev` as the image.
 
 ## What it does
 
