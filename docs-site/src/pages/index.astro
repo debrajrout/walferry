@@ -4,6 +4,7 @@ import '@fontsource-variable/spline-sans-mono';
 import '../styles/landing.css';
 import bench from '../data/bench.json';
 import proof from '../data/proof.json';
+import card from '../../../docs/images/race.png';
 
 const base = '/walferry/';
 const github = 'https://github.com/debrajrout/walferry';
@@ -30,6 +31,8 @@ const total = stops.length;
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content="https://debrajrout.github.io/walferry/" />
+    <meta property="og:image" content={new URL(card.src, 'https://debrajrout.github.io').href} />
+    <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://debrajrout.github.io/walferry/" />
     <link rel="icon" href={`${base}mark.svg`} type="image/svg+xml" />
     <meta name="theme-color" content="#d9e8ee" />

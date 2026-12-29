@@ -2,6 +2,7 @@
 import random, unittest
 from compare import compare, compare_tables, final_state
 from history import UNCHANGED, Change, parse
+from soak import grew
 from values import from_debezium, from_postgres
 
 K = {"public.t": ["id"]}
@@ -173,6 +174,20 @@ class Values(unittest.TestCase):
     def test_unknown_type_is_an_error(self):
         with self.assertRaises(ValueError):
             from_postgres("point", "(1,2)")
+
+
+class Growth(unittest.TestCase):
+    """The several-day test must see a slow leak, and must not cry about noise or a warm start."""
+
+    def test_a_leak_is_seen(self):
+        self.assertTrue(grew([30 + n for n in range(100)], 15))
+
+    def test_steady_is_fine(self):
+        self.assertFalse(grew([30, 45, 33, 38] * 25, 15))
+        self.assertFalse(grew([5 * n for n in range(20)] + [100] * 80, 15))
+
+    def test_too_short_to_say(self):
+        self.assertFalse(grew([1, 100, 1000], 15))
 
 
 if __name__ == "__main__":

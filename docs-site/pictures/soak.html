@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="common.css">
+<style>
+  body { background: var(--ink); color: #fff; }
+  h1 { position: absolute; left: 44px; top: 32px; font-size: 48px; }
+  .sum { position: absolute; left: 44px; right: 44px; top: 96px; font-size: 25px; color: #cfe0e7; }
+  pre { position: absolute; left: 0; right: 0; top: 150px; bottom: 0; padding: 18px 0 0 36px; background: #071a26; border-left: 8px solid var(--signal); overflow: hidden; font: 400 17.500px/27px Mono; color: #cfe0e7; }
+  pre em { font-style: normal; color: #ff8a78; } pre b { font-weight: 600; color: #8fd3a8; }
+</style>
+<h1></h1><p class="sum"></p><pre></pre>
+<script type="module">
+import { count } from './ship.js';
+const { lines, result } = await (await fetch('../src/data/soak.json')).json();
+const $ = (s) => document.querySelector(s), ROOM = 17;
+const rounds = lines.filter((l) => /^\s+\d+:\d\d/.test(l)), crashes = Object.values(result.stops).reduce((a, b) => a + b, 0);
+const long = result.hours >= 48 ? `${Math.floor(result.hours / 24)} days` : result.hours >= 1.9 ? `${Math.floor(result.hours)} hours` : 'One hour';
+$('h1').textContent = `${long} at sea, checked every minute`;
+const paint = (l) => l.replace(/  ok  /, '  <b>ok</b>  ').replace(/(walferry|Postgres|Kafka) (killed|stopped).*/, '<em>$&</em>');
+window.seconds = 14; window.still = 13;
+window.draw = (t) => {
+  const n = Math.min(rounds.length, Math.floor(rounds.length * Math.max(0, t - .3) / 10));
+  const seen = rounds.slice(0, n), hit = seen.reduce((s, l) => s + (l.match(/killed|stopped/g)?.length ?? 0), 0);
+  const total = seen.at(-1)?.match(/([\d,]+) in total/)[1] ?? '0';
+  $('.sum').textContent = n < rounds.length ? `${total} changes compared, ${hit} crashes and stops, 0 differences`
+    : `${count(result.changes)} changes compared, ${crashes} crashes and stops, 0 differences, never above ${Math.ceil(result.memory_mb.highest)} MB`;
+  $('pre').innerHTML = [`$ python lab/check/soak.py`, ...seen].slice(-ROOM).map(paint).join('\n');
+};
+if (!result.ok) throw new Error('only a run that passed may be shown');
+window.draw(0); window.ready = true;
+</script>

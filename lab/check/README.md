@@ -14,6 +14,7 @@ The checker is a separate Python program. It shares no code with the connector.
 | `edge.py` | 16 special cases, one after the other on one stack. |
 | `same.py` | Checks that walferry and Debezium write the same message for the same change. With `--avro` it compares Avro messages and their schemas. With `--theirs` it prints only what Debezium sends. |
 | `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. Its `mix` lab runs with Avro. |
+| `soak.py` | One walferry under steady load for days, with a crash now and then. Each minute it compares what arrived, and it watches memory and disk. |
 | `wire.py` | Helper for the other scripts: reads and decodes Kafka messages, JSON or Avro. An Avro message names its schema by number. |
 | `test_check.py` | Tests of the checker itself. It must catch each kind of damage. |
 | `compare.py`, `history.py`, `values.py` | Helpers: the expected history, the comparison and the value reading. |
@@ -86,6 +87,29 @@ has 25 stops and `fill` has 12, both with server crashes. Each run starts on a f
 reaches `--stops` (default 1000), or at the first failed run. Results go to `run/gate.jsonl`. The log of a
 failed run goes to `run/`.
 
+### `soak.py`
+
+The other tests start fresh each time. This one keeps the same servers and the same walferry for days, to find what only
+time shows: a slow leak, a disk that fills up, a slot that stops moving.
+
+It works in rounds of one minute. Then the work pauses for some seconds, and every change of that round is compared with
+Postgres, as in `crash.py`, for readers of committed rows. It also compares the whole table. The test stops at the first
+difference and leaves the servers up, to look at them.
+About every six hours it kills or stops walferry, or kills Postgres or Kafka.
+
+At the end it compares the last quarter of the run with the second one. The test fails if memory, disk use or the log that
+Postgres keeps for walferry went on growing.
+
+```sh
+export WALFERRY_IMAGE=ghcr.io/debrajrout/walferry:0.1.0-rc.1
+nohup python lab/check/soak.py --hours 72 > soak.log 2>&1 &
+tail -f soak.log
+```
+
+It needs about 4 cores, 8 GB of memory and 20 GB of disk, on a computer that does not sleep. Options: `--hours` (default 72),
+`--rate` (changes per second, about; default 1000), `--round` (seconds), `--stop-every` (minutes between crashes, 0 for none) and
+`--seed`. Each round is one line in `run/soak.jsonl`.
+
 ### `test_check.py`
 
 Unit tests of the comparison. They feed it exact copies and damaged copies of a history, and check that
@@ -116,6 +140,7 @@ python lab/check/crash.py mix --large --servers --stops 25   # large values read
 python lab/check/crash.py copy --stops 15 --how kill
 python lab/check/crash.py mix --servers --stops 25
 python lab/check/gate.py --stops 1000            # long run, three labs at once
+python lab/check/soak.py --hours 1 --stop-every 8  # the several-day test, for one hour
 ```
 
 To test Debezium, add `--tool debezium --version 3.8.0.Final` (or another version) to `crash.py`.

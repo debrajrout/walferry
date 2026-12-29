@@ -82,6 +82,7 @@ class Topic:
         while True:
             for m in c.consume(5000, timeout=10) or [None]:
                 if m is not None and m.error() and m.error().code() == KafkaError._PARTITION_EOF:
+                    self.next = m.offset()
                     c.close()
                     return out
                 if m is None or m.error():
@@ -90,9 +91,10 @@ class Topic:
                     out.append(wire.decode(m.value())[0])
 
 
-def truth(types):
+def truth(types, how="peek"):
+    """how: peek leaves the changes in the slot, get takes them out."""
     changes = []
-    for line in psql("select data from pg_logical_slot_peek_changes('referee', null, null)").splitlines():
+    for line in psql(f"select data from pg_logical_slot_{how}_changes('referee', null, null)").splitlines():
         got = parse(line, KEYS)
         if got and got[0] == "public.orders":
             types.update(got[2])
@@ -191,32 +193,36 @@ def copies(size, stop, count):
         first += size
 
 
+def work_sql(rnd, n, spread=0, transactions=20):
+    """Random work on the keys of session n, so sessions do not wait for each other."""
+    sql = []
+    for _ in range(transactions):
+        sql.append("begin;")
+        for _ in range(rnd.randint(1, 6)):
+            k, v, r = n * 1000 + rnd.randint(1, 200) + 6000 * rnd.randint(0, spread), rnd.randint(1, 10**6), rnd.random()
+            big = f"repeat(md5('{v}'), 200)"
+            if r < .35:
+                sql.append(f"insert into orders (id, customer, status, amount, paid, tags, big) values ({k}, {v}, 'n', {v}/100.0, true, "
+                           f"'{{\"v\": {v}}}', {big}) on conflict (id) do update set customer = excluded.customer, amount = excluded.amount;")
+            elif r < .7:
+                sql.append(f"update orders set customer = {v}, ratio = {v}/7.0 where id = {k};")
+            elif r < .8:
+                sql.append(f"update orders set big = {big} where id = {k};")
+            elif r < .85:
+                sql.append(f"update orders set id = {k + 500} where id = {k} and not exists (select 1 from orders where id = {k + 500});")
+            elif r < .9:
+                sql.append(f"update orders set amount = 'NaN' where id = {k};")
+            else:
+                sql.append(f"delete from orders where id in ({k}, {k + 500});")
+        sql.append("rollback;" if rnd.random() < .1 else "commit;")
+    return "\n".join(sql)
+
+
 def session(n, stop, count, spread=0):
-    """Random work on this session's own keys, so sessions do not wait for each other."""
     rnd = random.Random(n)
     while not stop.is_set():
-        sql = []
-        for _ in range(20):
-            sql.append("begin;")
-            for _ in range(rnd.randint(1, 6)):
-                k, v, r = n * 1000 + rnd.randint(1, 200) + 6000 * rnd.randint(0, spread), rnd.randint(1, 10**6), rnd.random()
-                big = f"repeat(md5('{v}'), 200)"
-                if r < .35:
-                    sql.append(f"insert into orders (id, customer, status, amount, paid, tags, big) values ({k}, {v}, 'n', {v}/100.0, true, "
-                               f"'{{\"v\": {v}}}', {big}) on conflict (id) do update set customer = excluded.customer, amount = excluded.amount;")
-                elif r < .7:
-                    sql.append(f"update orders set customer = {v}, ratio = {v}/7.0 where id = {k};")
-                elif r < .8:
-                    sql.append(f"update orders set big = {big} where id = {k};")
-                elif r < .85:
-                    sql.append(f"update orders set id = {k + 500} where id = {k} and not exists (select 1 from orders where id = {k + 500});")
-                elif r < .9:
-                    sql.append(f"update orders set amount = 'NaN' where id = {k};")
-                else:
-                    sql.append(f"delete from orders where id in ({k}, {k + 500});")
-            sql.append("rollback;" if rnd.random() < .1 else "commit;")
         try:
-            psql("\n".join(sql))
+            psql(work_sql(rnd, n, spread))
             count.append(20)
         except RuntimeError:  # Postgres was crashed on purpose; what was committed is in its log
             time.sleep(.3)

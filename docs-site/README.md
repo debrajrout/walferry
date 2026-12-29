@@ -15,3 +15,14 @@ To add a page, write the Markdown file, add it to `pages.mjs`, and add its name 
 
 The numbers on the home page are in [src/data](src/data). Change them only together with
 [the benchmark results](../lab/baseline/README.md), and only after a new run.
+
+## The animated pictures
+
+The pictures in the main README are drawn by the pages in [pictures](pictures), with the numbers in [src/data](src/data).
+After a change of the numbers, make them again. This needs `ffmpeg`.
+
+```sh
+npm install --no-save playwright-core && npx playwright-core install chromium-headless-shell
+node pictures/soak.mjs OUTPUT-FILE         # only after a new run of lab/check/soak.py
+node pictures/render.mjs race              # or sunk, or soak
+```

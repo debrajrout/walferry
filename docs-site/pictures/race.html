@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="common.css">
+<style>
+  header { position: absolute; left: 44px; right: 44px; top: 30px; }
+  header p { margin-top: 10px; font-size: 25px; }
+  .clock { position: absolute; right: 0; top: 2px; width: 206px; font: 800 58px/1 Archivo; font-stretch: 108%; letter-spacing: -.03em; }
+  .lane { position: absolute; left: 0; width: 1200px; overflow: hidden; }
+  .ship { position: absolute; }
+  .side { position: absolute; top: 168px; bottom: 44px; background: var(--ink); color: #fff; border-top: 8px solid var(--signal); }
+  .from { left: 0; width: 262px; } .to { right: 0; width: 250px; }
+  .side div { position: absolute; left: 44px; right: 0; } .to div { left: 26px; }
+  .side b { display: block; font-size: 36px; font-weight: 780; font-stretch: 114%; letter-spacing: -.015em; line-height: 1.15; }
+  .side span { font-size: 25px; font-weight: 600; }
+  .to .in b, .from .own { color: var(--signal); }
+  footer { position: absolute; left: 0; right: 0; bottom: 0; height: 44px; padding: 0 44px; background: var(--ink); color: #cfe0e7; font-size: 18px; line-height: 38px; }
+</style>
+<header><h1>Postgres to Kafka in 46 MB</h1><p>A million rows, at the real measured speed. A bigger ship means more memory.</p><div class="clock"></div></header>
+<main></main>
+<div class="side from"></div><div class="side to"></div>
+<footer>28 December 2026, one laptop, 2 cores for each tool. Debezium 3.8.0 with a 512 MB heap.</footer>
+<script type="module">
+import { ship, waves, count } from './ship.js';
+const bench = await (await fetch('../src/data/bench.json')).json();
+const of = (title, name) => bench.groups.find((g) => g.title === title).rows.find((r) => r.name === name).value;
+const ROWS = 1e6, START = 1, BOW = 262 + 104, END = 950;
+const lanes = [
+  { name: 'walferry', key: 'walferry', hull: '#c8321f', top: 168, height: 106, sea: '#2b8099' },
+  { name: 'DeltaForge', key: 'DeltaForge', hull: '#5f7f8d', top: 262, height: 132, sea: '#0f5c73' },
+  { name: 'Debezium', key: 'Debezium, 512 MB heap', hull: '#5f7f8d', top: 386, height: 200, sea: '#0a3f51' },
+].map((l) => ({ ...l, memory: of('Memory, one pipeline', l.key), speed: of('Speed, one pipeline', l.key) }));
+const main = document.querySelector('main'), clock = document.querySelector('.clock');
+for (const l of lanes) {
+  l.width = 98 * Math.sqrt(l.memory / lanes[0].memory); // so the area follows the memory
+  const lane = Object.assign(document.createElement('div'), { className: 'lane' });
+  lane.style.cssText = `top:${l.top}px;height:${l.height}px`;
+  lane.innerHTML = `<div class="ship" style="width:${l.width}px;bottom:${l.name === 'walferry' ? 25 : 22}px">${ship(l.name, l.hull)}</div>${waves(1200, 34, l.sea)}`;
+  main.append(lane);
+  l.ship = lane.firstChild;
+  const y = l.top + l.height - 176 - (l.name === 'Debezium' ? 122 : 78);
+  document.querySelector('.from').insertAdjacentHTML('beforeend', `<div style="top:${y}px"><span>${l.name}</span><b class="${l.name === 'walferry' ? 'own' : ''}">${l.memory} MB</b></div>`);
+  document.querySelector('.to').insertAdjacentHTML('beforeend', `<div style="top:${y}px"><b></b><span></span></div>`);
+  l.out = document.querySelector('.to').lastChild;
+}
+const longest = ROWS / Math.min(...lanes.map((l) => l.speed));
+window.seconds = START + longest + 3;
+window.still = START + ROWS / lanes[0].speed + .05;
+window.draw = (time) => {
+  const t = Math.max(0, time - START);
+  clock.textContent = `${Math.min(t, longest).toFixed(1)} s`;
+  lanes.forEach((l, i) => {
+    const rows = Math.min(ROWS, t * l.speed), done = rows === ROWS;
+    const sway = done ? 0 : Math.sin(time * 3 + i * 2) * 1.5;
+    l.ship.style.transform = `translate(${BOW - l.width + (END - BOW) * rows / ROWS}px, ${sway}px)`;
+    l.out.className = done ? 'in' : '';
+    l.out.children[0].textContent = done ? `${(ROWS / l.speed).toFixed(1)} s` : count(rows);
+    l.out.children[1].textContent = done ? 'all rows in Kafka' : 'rows in Kafka';
+  });
+};
+window.draw(0); window.ready = true;
+</script>

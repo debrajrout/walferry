@@ -1,30 +1,56 @@
 # walferry
 
-A small Postgres change data capture (CDC) connector in Rust. CDC means: it reads every insert, update and
-delete from Postgres and writes it to Kafka. walferry writes the same messages as Debezium's Postgres
-connector, so tools that read Debezium topics can read walferry's topics too.
+**Every Postgres change gets across. Sink it whenever you like.**
 
-**[Docs and numbers](https://debrajrout.github.io/walferry/)**
+walferry is one small Rust program that carries every insert, update and delete from Postgres to Kafka (this is
+called change data capture, or CDC). It writes the same messages as Debezium, so what reads Debezium topics can read
+walferry's too. There is no JVM.
 
-**Status: only a [trial version](https://github.com/debrajrout/walferry/releases) (`0.1.0-rc.1`) is out, and it has never been used in production.**
-The connector works in its tests.
-Do not use it for anything important yet.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/race.png">
+  <img src="docs/images/race.gif" width="100%" alt="Three ships carry a million rows from Postgres to Kafka. walferry needs 46 MB and 3.3 seconds, DeltaForge 199 MB and 4.5 seconds, Debezium 674 MB and 13 seconds.">
+</picture>
 
-## Why walferry
+**[Try it](examples/quickstart)** &nbsp; **[Docs](https://debrajrout.github.io/walferry/)** &nbsp; **[All numbers](lab/baseline/README.md)** &nbsp; **[Download](https://github.com/debrajrout/walferry/releases)**
 
-Each point has a test in this repository that you can run yourself.
+> **Only a trial version is out** (`0.1.0-rc.1`), and nobody has used walferry in production yet. Debezium has many years of
+> that. Do not use walferry for anything important before 0.1.
 
-- **Keeps what Debezium loses.** Real nulls, large unchanged values, nested arrays and more:
-  [the full list](docs/COMPARISON.md).
-- **Small.** One pipeline used 46 MB of memory where Debezium used 674 MB or more, and it caught up almost 4
-  times as fast ([numbers and method](lab/baseline/README.md)). Two million rows in one transaction pass in a 128 MB
-  container, also when Kafka is slow.
-- **Exactly once by default**, for readers that use `read_committed`. The crash tests kill walferry, Postgres and
-  Kafka at random moments, then compare every row.
-- **Small messages in Kafka.** A shop row takes 81 bytes with the default zstd, 148 with lz4 and 802 without
-  compression ([how it was measured](lab/baseline/README.md#size-and-cpu-per-format-compresspy)).
+## Small and fast
 
-Debezium has many years of production use, and walferry has none yet.
+| The same load for each tool | walferry | DeltaForge | Debezium |
+|---|---:|---:|---:|
+| Highest memory, small rows | **46 MB** | 199 MB | 674 MB |
+| Catching up, small rows | **307,692 rows/s** | 224,719 rows/s | 77,065 rows/s |
+| Catching up, 20 KB rows, 8 pipelines | 26,381 rows/s | **35,595 rows/s** | 5,680 rows/s |
+
+One laptop, 2 cores for each tool. Debezium 3.8.0 had a 512 MB heap, and 2 GB for the 20 KB rows. DeltaForge wins with large
+rows, and Debezium with a 1 GB heap had the lowest delay with one pipeline.
+[All results and how to repeat them](lab/baseline/README.md). Two million rows in one transaction pass in a 128 MB container,
+also when Kafka is slow. A shop row takes 81 bytes in Kafka with the default compression, and 802 without.
+
+## We crash it on purpose
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/sunk.png">
+  <img src="docs/images/sunk.gif" width="100%" alt="The ferry sinks with four rows on board. Postgres still has them, so they board again and arrive once. Then 1,056 marks appear, one for each stop or crash in the test. No row was lost.">
+</picture>
+
+A test kills walferry, Postgres and Kafka at random moments. Then it compares every change in Kafka with Postgres. In 1,056
+stops and crashes and 14.5 million changes, nothing was lost or wrong, and readers of committed rows (`read_committed`)
+got each change exactly once. That run was on 28 December 2026, on the build before encryption, failover and reading large
+values were added; later builds passed shorter runs. [Run it yourself](lab/check/README.md), against walferry or against Debezium.
+
+## Keeps what Debezium loses
+
+| In Postgres | Debezium 3.8.0 sends | walferry sends |
+|---|---|---|
+| A real `null` in a column with the default `'r'` | `"r"` | `null` |
+| A numeric array that holds `NaN` | `null` for the whole array | the array |
+| Arrays inside arrays | `null` for each inner array | the values |
+| A large array of dates that the update did not touch | `null`, as if it was erased | a placeholder, or the real value if you ask for it |
+
+[The full list, with a test for each line](docs/COMPARISON.md)
 
 ## Goals, in this order
 
