@@ -410,9 +410,10 @@ pub fn write(out: &mut Vec<u8>, kind: &Kind, text: &[u8]) -> Result<()> {
     match kind {
         Kind::Text | Kind::Uuid => json::string(out, utf8(text)?),
         Kind::Int => {
-            // Already the right text, so it is only checked.
+            // Already the right text, so it is only checked. JSON does not allow a zero in front of other digits.
             let digits = text.strip_prefix(b"-").unwrap_or(text);
-            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            let zero_first = digits.len() > 1 && digits.starts_with(b"0");
+            if digits.is_empty() || zero_first || !digits.iter().all(u8::is_ascii_digit) {
                 return Err(unreadable("a whole number", text));
             }
             out.extend_from_slice(text);
@@ -836,6 +837,9 @@ mod tests {
             (Kind::Bool, "t", "true"),
             (Kind::Bool, "true", "error"),
             (Kind::Int, "-9223372036854775808", "-9223372036854775808"),
+            (Kind::Int, "0", "0"),
+            (Kind::Int, "00", "error"),
+            (Kind::Int, "-07", "error"),
             (Kind::Int, "1.0", "error"),
             (Kind::Float, "1e+20", "1e+20"),
             (Kind::Float, "-0.1", "-0.1"),
