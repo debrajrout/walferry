@@ -1,6 +1,6 @@
 # Releases
 
-There is no release yet. This page is for the maintainer, and shows how anyone can check a release later.
+Only trial versions such as `0.1.0-rc.1` exist so far. This page is for the maintainer, and shows how anyone can check a release later.
 
 ## Make a release
 
@@ -17,7 +17,7 @@ There is no release yet. This page is for the maintainer, and shows how anyone c
 4. Read the draft on GitHub and publish it.
 
 The tested image is the one that is pushed, and the program in the download comes out of that same image. A version
-is never replaced: if something is wrong, make a new one.
+with a dash, such as `0.1.0-rc.1`, is marked as a pre-release. A version is never replaced: if something is wrong, make a new one.
 
 To rehearse, start the workflow by hand from the Actions page. It builds and tests, but pushes and signs nothing.
 

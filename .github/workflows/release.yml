@@ -83,9 +83,11 @@ jobs:
       - uses: actions/attest@v4
         with: { subject-checksums: files/SHA256SUMS }
       - run: |
-          gh attestation verify "oci://$REPO@$DIGEST" --repo "$GITHUB_REPOSITORY"
-          for file in files/walferry-*.tar.gz; do gh attestation verify "$file" --repo "$GITHUB_REPOSITORY"; done
+          check() { for wait in 5 10 20 40 0; do gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" && return; sleep $wait; done; return 1; }
+          check "oci://$REPO@$DIGEST" # a new signature can take a moment to show up
+          for file in files/walferry-*.tar.gz; do check "$file"; done
           release/notes.sh "$VERSION" > notes.md
           printf '\nImage: `%s:%s`\nDigest: `%s`\n' "$REPO" "${VERSION#v}" "$DIGEST" >> notes.md
-          gh release create "$VERSION" --draft --verify-tag --title "walferry ${VERSION#v}" --notes-file notes.md files/walferry-*.tar.gz files/SHA256SUMS
+          case "$VERSION" in *-*) set -- --prerelease ;; esac
+          gh release create "$VERSION" --draft "$@" --verify-tag --title "walferry ${VERSION#v}" --notes-file notes.md files/walferry-*.tar.gz files/SHA256SUMS
         env: { DIGEST: "${{ steps.push.outputs.digest }}" }

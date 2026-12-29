@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.1
 
-No version has been released yet.
+A trial version, to test how releases are made. Do not use it for anything important.
 
 - Streaming from Postgres logical replication to Kafka. Saved positions are kept in Kafka.
 - Backfill: copies the existing rows of each table by primary key while streaming goes on.
