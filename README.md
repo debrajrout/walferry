@@ -77,7 +77,8 @@ More sources and destinations come after it, see [ROADMAP.md](ROADMAP.md).
 [examples/quickstart](examples/quickstart) starts Postgres, Kafka and walferry with a demo table:
 
 ```sh
-cd examples/quickstart && docker compose up -d --build
+git clone https://github.com/debrajrout/walferry.git
+cd walferry/examples/quickstart && docker compose up -d
 ```
 
 ## Set it up

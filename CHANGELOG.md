@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A test that keeps one walferry under load for days and checks every change: `lab/check/soak.py`.
+- The quickstart downloads the published image instead of building walferry, and shows what you should see.
 
 ## 0.1.0-rc.1
 
