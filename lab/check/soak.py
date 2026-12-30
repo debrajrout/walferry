@@ -88,6 +88,14 @@ def longest(values, starts):
     return max((values[a:b] for a, b in zip(edges, edges[1:])), key=len)
 
 
+def remarks(changes, before, slept):
+    """What is odd about the work of this round, and whether it leaves nothing to trust."""
+    notes = [f"the computer slept {slept:.0f} s"] if slept >= 2 else []
+    if before and changes < statistics.median(before) / 2:
+        notes.append(f"only {changes / statistics.median(before):.0%} of the usual work")
+    return notes, changes == 0 and slept < 2
+
+
 def interrupt(tool, kind):
     if kind in ("postgres", "kafka"):
         crash_server(kind)
@@ -135,6 +143,7 @@ def main():
     try:
         while time.time() - began < a.hours * 3600 and not problem:
             number, until, happened = number + 1, time.time() + a.round, []
+            clocks = time.time() - time.monotonic()  # the second one stands still while the computer sleeps
             load.go.set()
             while time.time() < until:
                 if time.time() >= crash_at:
@@ -163,6 +172,11 @@ def main():
             tables = compare_tables(real_table(types), table)
             if res["bad"] or res["events"] != res["changes"] or tables["missing"] or tables["extra"] or tables["different"]:
                 problem = {"round": number, **res, "table": tables}
+            slept = max(0, time.time() - time.monotonic() - clocks)
+            notes, empty = remarks(res["changes"], seen["changes"], slept)
+            if empty:
+                problem = problem or {"round": number, "error": "Postgres made no changes, so this round checked nothing"}
+            seen["changes"].append(res["changes"])
             total += res["changes"]
             stops.update(happened)
             if {"kill", "stop"} & set(happened):
@@ -171,10 +185,10 @@ def main():
                 seen[k].append(numbers[k])
             minutes = int(time.time() - began) // 60
             log.write(json.dumps({"round": number, "minutes": minutes, "changes": res["changes"], "events": res["events"], "bad": res["bad"],
-                                  "table": tables, "stops": happened, **numbers}) + "\n")
+                                  "table": tables, "stops": happened, "slept": round(slept), **numbers}) + "\n")
             names = {"kill": "walferry killed", "stop": "walferry stopped", "postgres": "Postgres killed", "kafka": "Kafka killed"}
-            print(f"{minutes // 60:3}:{minutes % 60:02}  {'DIFFERENT' if problem else 'ok'}  {res['changes']:>7,} changes checked  {total:>13,} in total"
-                  f"  memory {numbers['memory_mb']:>5.1f} MB  {', '.join(names[h] for h in happened)}".rstrip(), flush=True)
+            print(f"{minutes // 60:3}:{minutes % 60:02}  {'FAILED' if problem else 'ok'}  {res['changes']:>7,} changes checked  {total:>13,} in total"
+                  f"  memory {numbers['memory_mb']:>5.1f} MB  {', '.join([names[h] for h in happened] + notes)}".rstrip(), flush=True)
     except KeyboardInterrupt:
         print("stopped by hand", flush=True)
     except Exception as e:
@@ -183,7 +197,7 @@ def main():
     ok = not problem and not grown and number > 0
     print(json.dumps({"ok": ok, "image": image, "hours": round((time.time() - began) / 3600, 2), "rounds": number, "changes": total,
                       "stops": dict(stops), "seed": seed, "kept_growing": grown, "problem": problem,
-                      **{k: {"middle": statistics.median(v), "highest": max(v), "last": v[-1]} for k, v in seen.items() if v}}, default=str))
+                      **{k: {"middle": statistics.median(v), "highest": max(v), "last": v[-1]} for k, v in seen.items() if v and k in WATCHED}}, default=str))
     if problem:
         for name in ("walferry", "kafka", "postgres"):
             (out / f"soak{LAB or ''}-{name}.log").write_text(sh("sh", "-c", f"docker logs --tail 2000 {PROJECT}-{name}-1 2>&1", check=False))

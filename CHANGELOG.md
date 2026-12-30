@@ -3,7 +3,8 @@
 ## Unreleased
 
 - A test that keeps one walferry under load for days and checks every change: `lab/check/soak.py`.
-- The quickstart downloads the published image instead of building walferry, and shows what you should see.
+- The quickstart downloads the published image instead of building walferry, and shows what you should see. CI follows it on every change.
+- The big crash test now also reads large values from the table. `0.1.0-rc.1` passed 1,052 stops and 14.5 million changes.
 
 ## 0.1.0-rc.1
 

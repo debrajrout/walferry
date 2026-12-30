@@ -24,7 +24,7 @@ From the [ROADMAP](../ROADMAP.md):
 
 - Streaming, backfill, exactly-once delivery, and JSON.
 - Avro with a schema registry.
-- 1,000 random stops in one test run, with nothing lost or wrong. The last run had 1,056 stops and 14.5 million
+- 1,000 random stops in one test run, with nothing lost or wrong. The last run, on `0.1.0-rc.1`, had 1,052 stops and 14.5 million
   changes.
 - An encrypted Kafka connection, and encryption in the default build.
 - A Postgres failover to a standby.

@@ -33,13 +33,13 @@ also when Kafka is slow. A shop row takes 81 bytes in Kafka with the default com
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/sunk.png">
-  <img src="docs/images/sunk.gif" width="100%" alt="The ferry sinks with four rows on board. Postgres still has them, so they board again and arrive once. Then 1,056 marks appear, one for each stop or crash in the test. No row was lost.">
+  <img src="docs/images/sunk.gif" width="100%" alt="The ferry sinks with four rows on board. Postgres still has them, so they board again and arrive once. Then 1,052 marks appear, one for each stop or crash in the test. No row was lost.">
 </picture>
 
-A test kills walferry, Postgres and Kafka at random moments. Then it compares every change in Kafka with Postgres. In 1,056
+A test kills walferry, Postgres and Kafka at random moments. Then it compares every change in Kafka with Postgres. In 1,052
 stops and crashes and 14.5 million changes, nothing was lost or wrong, and readers of committed rows (`read_committed`)
-got each change exactly once. That run was on 28 December 2026, on the build before encryption, failover and reading large
-values were added; later builds passed shorter runs. [Run it yourself](lab/check/README.md), against walferry or against Debezium.
+got each change exactly once. That run was on 30 December 2026, with the published image of `0.1.0-rc.1`. Encryption and
+failover have their own tests. [Run it yourself](lab/check/README.md), against walferry or against Debezium.
 
 The next test keeps one walferry under load for days. This is the real output of its first trial, one hour on a laptop:
 2,993,595 changes, 6 crashes of Postgres, Kafka and walferry, 0 differences. The highest memory measured was 53 MB.

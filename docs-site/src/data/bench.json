@@ -14,7 +14,7 @@
       "than": "almost 4 times tuned Debezium, on 2 cores of a laptop"
     },
     {
-      "what": "Rows lost in 1,056 stops and crashes",
+      "what": "Rows lost in 1,052 stops and crashes",
       "value": "0",
       "than": "out of 14.5 million changes"
     }

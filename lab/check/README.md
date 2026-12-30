@@ -11,9 +11,10 @@ The checker is a separate Python program. It shares no code with the connector.
 | File | What it does |
 |---|---|
 | `crash.py` | Runs one scenario and stops or kills the tool while it works. Then it compares the result. |
-| `edge.py` | 16 special cases, one after the other on one stack. |
+| `quickstart.py` | Runs the commands of the quickstart page, in order, and compares the output with what the page shows. |
+| `edge.py` | 19 special cases, one after the other on one stack. |
 | `same.py` | Checks that walferry and Debezium write the same message for the same change. With `--avro` it compares Avro messages and their schemas. With `--theirs` it prints only what Debezium sends. |
-| `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. Its `mix` lab runs with Avro. |
+| `gate.py` | Runs `crash.py` many times, on three labs side by side, until enough stops were survived. Its `mix` lab takes turns: Avro, then large values read from the table. |
 | `soak.py` | One walferry under steady load for days, with a crash now and then. After each minute of work it compares what arrived, and it watches memory and disk. |
 | `wire.py` | Helper for the other scripts: reads and decodes Kafka messages, JSON or Avro. An Avro message names its schema by number. |
 | `test_check.py` | Tests of the checker itself. It must catch each kind of damage. |
@@ -97,6 +98,8 @@ Postgres, as in `crash.py`, for readers of committed rows. It also compares the 
 difference and leaves the servers up, to look at them.
 About every six hours it kills or stops walferry, or kills Postgres or Kafka.
 
+A round also says when the computer slept or when Postgres made much less work than usual. A round without any change fails.
+
 At the end it compares the last quarter of the run with the second one. The test fails if disk use or the log that Postgres
 keeps for walferry went on growing. For memory it looks at the longest stretch without a new start of walferry.
 
@@ -106,7 +109,7 @@ nohup python lab/check/soak.py --hours 72 > soak.log 2>&1 &
 tail -f soak.log
 ```
 
-It needs about 4 cores, 8 GB of memory and 20 GB of disk, on a computer that does not sleep. Options: `--hours` (default 72),
+It needs about 4 cores, 8 GB of memory and 20 GB of disk, on a computer that does not sleep (a laptop also sleeps when you close its lid). Options: `--hours` (default 72),
 `--rate` (changes per second, about; default 1000), `--round` (seconds), `--stop-every` (minutes between crashes, 0 for none) and
 `--seed`. Each round is one line in `run/soak.jsonl`.
 

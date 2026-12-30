@@ -34,6 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         run:
+          - quickstart.py
           - edge.py
           - same.py
           - same.py --avro

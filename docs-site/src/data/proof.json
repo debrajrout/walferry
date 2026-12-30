@@ -1,11 +1,11 @@
 {
   "changes": "14.5 million",
-  "minutes": 55,
-  "perRun": "10 to 30 stops",
+  "minutes": 59,
+  "perRun": "12 to 32 stops",
   "kinds": [
-    { "id": "kill", "count": 716, "label": "times walferry killed" },
-    { "id": "stop", "count": 215, "label": "normal stops" },
-    { "id": "postgres", "count": 69, "label": "Postgres crashes" },
-    { "id": "kafka", "count": 56, "label": "Kafka crashes" }
+    { "id": "kill", "count": 735, "label": "times walferry killed" },
+    { "id": "stop", "count": 210, "label": "normal stops" },
+    { "id": "postgres", "count": 54, "label": "Postgres crashes" },
+    { "id": "kafka", "count": 53, "label": "Kafka crashes" }
   ]
 }

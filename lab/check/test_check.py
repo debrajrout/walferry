@@ -2,7 +2,7 @@
 import random, unittest
 from compare import compare, compare_tables, final_state
 from history import UNCHANGED, Change, parse
-from soak import grew, longest
+from soak import grew, longest, remarks
 from values import from_debezium, from_postgres
 
 K = {"public.t": ["id"]}
@@ -174,6 +174,22 @@ class Values(unittest.TestCase):
     def test_unknown_type_is_an_error(self):
         with self.assertRaises(ValueError):
             from_postgres("point", "(1,2)")
+
+
+class Remarks(unittest.TestCase):
+    """The several-day test must say why a round was short, and must not call an empty round good."""
+
+    def test_normal(self):
+        self.assertEqual(remarks(70_000, [72_000] * 5, 0.1), ([], False))
+        self.assertEqual(remarks(70_000, [], 0), ([], False))
+
+    def test_sleep_and_little_work(self):
+        self.assertEqual(remarks(29_202, [72_000] * 5, 39), (["the computer slept 39 s", "only 41% of the usual work"], False))
+
+    def test_empty_round(self):
+        self.assertTrue(remarks(0, [], 0)[1])
+        self.assertTrue(remarks(0, [72_000], 0)[1])
+        self.assertFalse(remarks(0, [72_000], 60)[1])
 
 
 class Growth(unittest.TestCase):
